@@ -93,44 +93,6 @@ jobs:
           path: ${{ github.workspace }}/output/*
           if-no-files-found: error
 
-  release:
-    needs: build
-    runs-on: ubuntu-latest
-    concurrency:
-      group: bundle-modxo-release
-      cancel-in-progress: false
-    if: startsWith(github.ref, 'refs/heads/main') || startsWith(github.ref, 'refs/heads/custom') || startsWith(github.ref, 'refs/tags/')
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
-        id: artifacts
-        with:
-          path: pipeline/build/artifacts
-          merge-multiple: true
-
-      - name: List Files
-        run: |
-          ls -la ${{ steps.artifacts.outputs.download-path }}
-
-      - name: Archive release artifacts
-        run: |
-          cd "${{ steps.artifacts.outputs.download-path }}"
-          zip -r "${{ github.workspace }}/modxo-bundle.zip" .
-
-      - name: Update latest draft release
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/custom'
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: latest
-          draft: true
-          files: |
-            ${{ github.workspace }}/modxo-bundle.zip
-            ${{ steps.artifacts.outputs.download-path }}/*
-
-      - name: Publish tag release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v3
-        with:
-          files: |
-            ${{ github.workspace }}/modxo-bundle.zip
-            ${{ steps.artifacts.outputs.download-path }}/*
+  # No GitHub Releases job: this fork only needs CI builds + workflow artifacts.
+  # Downstream release publishing was upstream Team-Resurgent baggage and failed
+  # here with 403 (token cannot create releases).
