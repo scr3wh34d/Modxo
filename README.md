@@ -212,6 +212,95 @@ docker compose run --rm bios2uf2
 
 ---
 
+## Out-of-band debug / control (SMBus + dual CDC)
+
+Modxo exposes a second USB CDC interface as an always-available control port.
+Even if the Xbox CPU is hung, a Linux host can still probe SMBus, watch LPC
+heartbeat age, and ask the PIC/SMC to reset, power-cycle, or power-off.
+
+This does **not** drive `LRESET#` and does **not** use the Pico 1200-baud
+BOOTSEL trick for Xbox power control. Power commands go to the Xbox PIC over
+SMBus (same register values PrometheOS/Cerbios use via `HalWriteSMBusValue`).
+
+### Wiring (Modxo V3 / RP2040-Tiny style)
+
+Owner-wired (already present on the target hardware this feature targets):
+
+| Xbox LPC header | Signal        | RP2040 GPIO | Notes                                      |
+|-----------------|---------------|-------------|--------------------------------------------|
+| Pin 14          | SMBus SDA     | GP12        | i2c0 SDA / Modxo expansion port            |
+| Pin 13          | SMBus SCL     | GP13        | i2c0 SCL / Modxo expansion port            |
+| GND             | Ground        | header GND  | Shared ground                              |
+
+- Do **not** enable pull-ups on the Pico; the Xbox SMBus already has pull-ups to 3.3V.
+- Firmware uses a **bit-banged open-drain multi-master** (not the HW I2C block): checks bus idle before START, detects arbitration loss / bus errors, retries with backoff, and always releases the lines. Hardware I2C on RP2040 is a poor fit for polite second-master use on a live MCPX bus; PIO SMs are already consumed by LPC/serirq/WS2812.
+- On boards where GP12/GP13 are the expansion I2C port, the expansion HW I2C driver refuses to claim those pins while OOB owns them (LCD on GP14/15 i2c1 is unaffected).
+
+Default pin mapping follows each board's `EXPANSION_PORT_I2C_*` pins (overridable via `XBOX_SMBUS_SDA` / `XBOX_SMBUS_SCL` in the board cmake).
+
+### USB interfaces
+
+| Interface | Role                         | udev symlink   |
+|-----------|------------------------------|----------------|
+| CDC0 (IF 0) | SuperIO / COM1 bridge (unchanged) | `/dev/modxo`     |
+| CDC1 (IF 2) | OOB control port             | `/dev/modxo-ctl` |
+
+Sample udev rules: [`udev/99-modxo.rules`](udev/99-modxo.rules) (`GROUP=uucp`, `MODE=0660`, `ENV{ID_MM_DEVICE_IGNORE}=1`).
+
+### Control protocol (line-based text on CDC1)
+
+```
+help
+status
+heartbeat
+hb-stale <ms>              # 0 disables unsolicited HB-STALE
+smbus scan
+smbus read <addr7> <reg>
+smbus write <addr7> <reg> <val>
+reset CONFIRM              # PIC 0x10 reg 0x02 = 0x01
+cycle CONFIRM              # PIC 0x10 reg 0x02 = 0x40
+off CONFIRM                # PIC 0x10 reg 0x02 = 0x80
+```
+
+Destructive commands require an explicit `CONFIRM` or `--confirm` token so a
+stray line cannot reboot the box.
+
+### LPC heartbeat
+
+Guest (or a BIOS/app) may write a counter to I/O port **`0xDEA0`**
+(`LPC_HEARTBEAT_PORT`). `status` / `heartbeat` report the last value, ms since
+that write, and ms since any LPC cycle was seen (hang detection without guest
+cooperation). If `hb-stale` is non-zero, the control port emits an unsolicited
+`HB-STALE` line when the heartbeat is older than that timeout.
+
+### Safety caveats
+
+- Shared bus with the MCPX: keep transactions short; the firmware never holds SCL/SDA indefinitely.
+- SMBus power commands only work while the Xbox standby / SMBus rail is powered. You **cannot power ON a fully-off box** via SMBus from Modxo.
+- Do not confuse Pico BOOTSEL / picotool reset with Xbox reset.
+- Soft `reset` while Modxo is USB-powered can leave a weird boot state; prefer power-cycling the Xbox (or unplug USB) if that happens. LPC quiet-around-reset was tried and reverted — it broke PrometheOS boot.
+- No Microsoft/retail Xbox BIOS binaries are bundled with this firmware.
+
+### Host protocol unit test
+
+```bash
+cmake -S host -B build-host && cmake --build build-host && ./build-host/oob_protocol_test
+```
+
+### Hardware test checklist (not run in CI)
+
+1. Flash `modxo_rp2040_zero_tiny.uf2` (or your board variant); confirm two CDC ports appear.
+2. Install udev rules; check `/dev/modxo` and `/dev/modxo-ctl`.
+3. `picocom /dev/modxo-ctl` → `help` → expect command list.
+4. `smbus scan` → expect **0x10** (PIC). Often also **0x45** (video encoder) and/or **0x4C** / **0x54** (temp / other). Exact set varies by revision.
+5. `smbus read 0x10 0x01` → PIC version (do this **before** any reset/cycle/off).
+6. `status` → PIC version / temps if reachable; heartbeat + LPC age fields present.
+7. With Xbox running, confirm `lpc_age_ms` stays small; freeze the box (or pull LPC activity) and watch age grow / optional `HB-STALE`.
+8. Only after scan+version look sane: `reset CONFIRM` (or `cycle` / `off`) and verify Xbox reacts. `reset` without `CONFIRM` must be rejected.
+9. Confirm COM1 (`/dev/modxo`) SuperIO bridge still works independently of the control port.
+
+**Untested on real Xbox hardware in this PR** (no LPC/SMBus attached in CI). Bit-bang timing, arbitration under MCPX traffic, and temperature register layouts should be validated on the owner's Modxo V3 + RP2040-Tiny wiring.
+
 ## Known bugs
 
 - Windbg get stuck sometimes when connected to Modxo SuperIO's serial port
