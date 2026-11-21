@@ -23,11 +23,13 @@
 #define CFG_TUSB_RHPORT0_MODE (OPT_MODE_DEVICE)
 #endif
 
+/* OOB help/status replies are hundreds of bytes; keep RX modest but enlarge
+ * TX so one reply usually fits without depending only on wait/flush pacing. */
 #ifndef CFG_TUD_CDC_RX_BUFSIZE
 #define CFG_TUD_CDC_RX_BUFSIZE (TUD_OPT_HIGH_SPEED ? 512 : 64)
 #endif
 #ifndef CFG_TUD_CDC_TX_BUFSIZE
-#define CFG_TUD_CDC_TX_BUFSIZE (TUD_OPT_HIGH_SPEED ? 512 : 64)
+#define CFG_TUD_CDC_TX_BUFSIZE (512)
 #endif
 #ifndef CFG_TUD_CDC_EP_BUFSIZE
 #define CFG_TUD_CDC_EP_BUFSIZE (TUD_OPT_HIGH_SPEED ? 512 : 64)

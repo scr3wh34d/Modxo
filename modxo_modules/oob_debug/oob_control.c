@@ -25,27 +25,53 @@ static bool stale_announced = false;
 static repeating_timer_t poll_timer;
 static volatile bool poll_kick = false;
 
+/*
+ * Write a full reply to CDC1. TX FIFO is small (often 64B), so long help/status
+ * text must wait for the host to drain instead of giving up mid-string.
+ * Previous code called tud_task() once and broke when still full — that
+ * truncated replies at ~one USB packet.
+ */
 static void cdc_write_str(const char *s)
 {
     if (!tud_cdc_n_connected(OOB_CDC_ITF)) {
         return;
     }
     size_t n = strlen(s);
+    /* Bound wait so a stuck host cannot freeze core1 forever. */
+    const uint32_t wait_deadline_us = time_us_32() + 500000u; /* 500 ms */
+
     while (n) {
+        if (!tud_cdc_n_connected(OOB_CDC_ITF)) {
+            return;
+        }
+
         uint32_t avail = tud_cdc_n_write_available(OOB_CDC_ITF);
         if (!avail) {
+            /* Push any queued bytes to the USB engine, then let TinyUSB run. */
+            tud_cdc_n_write_flush(OOB_CDC_ITF);
             tud_task();
             avail = tud_cdc_n_write_available(OOB_CDC_ITF);
             if (!avail) {
-                break;
+                if ((int32_t)(time_us_32() - wait_deadline_us) >= 0) {
+                    /* Host not reading — drop remainder rather than hang. */
+                    break;
+                }
+                tight_loop_contents();
+                continue;
             }
         }
+
         uint32_t chunk = (uint32_t)n < avail ? (uint32_t)n : avail;
         tud_cdc_n_write(OOB_CDC_ITF, s, chunk);
         s += chunk;
         n -= chunk;
+
+        /* Flush each chunk so a full FIFO can drain to the host promptly. */
+        tud_cdc_n_write_flush(OOB_CDC_ITF);
+        tud_task();
     }
     tud_cdc_n_write_flush(OOB_CDC_ITF);
+    tud_task();
 }
 
 static void handle_line(char *line)

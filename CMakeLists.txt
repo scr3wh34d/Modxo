@@ -76,8 +76,12 @@ foreach(subdir ${dirs})
 endforeach()
 
 #Source files
+# usb_descriptors.c must live on the executable (not only in liboob_debug.a)
+# so dual-CDC tud_descriptor_* symbols actually get linked. See oob_debug
+# CMakeLists for the static-archive pitfall this avoids.
 target_sources(${PROJECT_NAME} PRIVATE
     src/main.c
+    modxo_modules/oob_debug/usb_descriptors.c
 )
 
 # SDCard debug
@@ -101,6 +105,21 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 # Ensure dual-CDC tusb_config.h from oob_debug is found before pico_stdio_usb's.
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/modxo_modules/oob_debug
+)
+
+# Disable pico_stdio_usb's stock single-CDC descriptors.
+# pico_stdio_usb is an INTERFACE library (sources compile into consumers),
+# so only INTERFACE compile defs are allowed on it.
+target_compile_definitions(pico_stdio_usb INTERFACE
+    PICO_STDIO_USB_USE_DEFAULT_DESCRIPTORS=0
+    PICO_STDIO_USB_ENABLE_RESET_VIA_BAUD_RATE=0
+    CFG_TUD_CDC=2
+)
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+    PICO_STDIO_USB_USE_DEFAULT_DESCRIPTORS=0
+    PICO_STDIO_USB_ENABLE_RESET_VIA_BAUD_RATE=0
+    CFG_TUD_CDC=2
+    MODXO_OOB_DEBUG=1
 )
 
 set(PICO_DEFAULT_BINARY_TYPE copy_to_ram)

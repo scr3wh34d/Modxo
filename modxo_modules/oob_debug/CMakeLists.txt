@@ -1,9 +1,13 @@
+# NOTE: usb_descriptors.c is NOT in this static lib. Static archives only
+# pull .o files that resolve undefined symbols; pico_stdio_usb already
+# provides tud_descriptor_* so the linker never extracted our dual-CDC
+# descriptors (device kept enumerating as stock "Pico" / single CDC).
+# The main executable lists usb_descriptors.c in target_sources instead.
 add_library(oob_debug STATIC
     ${CMAKE_CURRENT_LIST_DIR}/smbus_bb.c
     ${CMAKE_CURRENT_LIST_DIR}/heartbeat.c
     ${CMAKE_CURRENT_LIST_DIR}/oob_protocol.c
     ${CMAKE_CURRENT_LIST_DIR}/oob_control.c
-    ${CMAKE_CURRENT_LIST_DIR}/usb_descriptors.c
 )
 
 # Our tusb_config.h (CFG_TUD_CDC=2) must win over pico_stdio_usb's copy.

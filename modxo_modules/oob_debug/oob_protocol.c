@@ -202,6 +202,7 @@ static void do_power(oob_cmd_result_t *out, uint8_t cmd, const char *name, const
         out->ok = false;
         return;
     }
+    /* PIC SMBus power command only — do not touch LPC (quiet mode broke PrometheOS). */
     smbus_result_t r = smbus_write_byte(XBOX_PIC_ADDR, PIC_REG_POWER_CTRL, cmd);
     if (r == SMBUS_OK) {
         snprintf(out->reply, sizeof(out->reply),

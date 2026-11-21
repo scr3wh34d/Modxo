@@ -278,6 +278,7 @@ cooperation). If `hb-stale` is non-zero, the control port emits an unsolicited
 - Shared bus with the MCPX: keep transactions short; the firmware never holds SCL/SDA indefinitely.
 - SMBus power commands only work while the Xbox standby / SMBus rail is powered. You **cannot power ON a fully-off box** via SMBus from Modxo.
 - Do not confuse Pico BOOTSEL / picotool reset with Xbox reset.
+- Soft `reset` while Modxo is USB-powered can leave a weird boot state; prefer power-cycling the Xbox (or unplug USB) if that happens. LPC quiet-around-reset was tried and reverted — it broke PrometheOS boot.
 - No Microsoft/retail Xbox BIOS binaries are bundled with this firmware.
 
 ### Host protocol unit test
