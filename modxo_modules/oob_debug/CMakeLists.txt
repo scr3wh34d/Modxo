@@ -12,9 +12,13 @@ add_library(oob_debug STATIC
 )
 
 # Our tusb_config.h (CFG_TUD_CDC=2) must win over pico_stdio_usb's copy.
+# superio/include: oob_protocol reports COM1 drop counters via uart_16550 accessors.
 target_include_directories(oob_debug PUBLIC
     ${CMAKE_CURRENT_LIST_DIR}/include
     ${CMAKE_CURRENT_LIST_DIR}
+)
+target_include_directories(oob_debug PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/../superio/include
 )
 
 target_compile_definitions(oob_debug PUBLIC

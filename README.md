@@ -265,10 +265,21 @@ Notes:
 
 | Interface | Role                         | udev symlink   |
 |-----------|------------------------------|----------------|
-| CDC0 (IF 0) | SuperIO / COM1 bridge (unchanged) | `/dev/modxo`     |
+| CDC0 (IF 0) | SuperIO / COM1 bridge        | `/dev/modxo`     |
 | CDC1 (IF 2) | OOB control port             | `/dev/modxo-ctl` |
 
 Sample udev rules: [`udev/99-modxo.rules`](udev/99-modxo.rules) (`GROUP=uucp`, `MODE=0660`, `ENV{ID_MM_DEVICE_IGNORE}=1`).
+
+### SuperIO COM1 (virtual 16550 on CDC0)
+
+COM1 TX is non-blocking toward the Xbox guest. While the USB CDC0 TX FIFO
+has room, LSR still shows real backpressure (THRE/TEMT follow
+`tud_cdc_write_available()`), so a slow host drain loses nothing. If the
+FIFO stays full for longer than a **20 ms** grace period, LSR reports
+THRE|TEMT anyway and further guest writes are dropped and counted. Holding
+DTR with no reader therefore no longer hangs the console; log bytes are
+dropped instead. `status` reports `com1_dropped` / `com1_drop_mode`; `com1`
+/ `com1 clear` show or reset the counters.
 
 ### Control protocol (line-based text on CDC1)
 
@@ -279,6 +290,8 @@ heartbeat
 hb-stale <ms>              # 0 disables unsolicited HB-STALE
 post                       # dump port 0x80 POST capture
 post clear                 # reset first + recent buffers
+com1                       # COM1 drop counters + LCR/IER/FCR/DLL/DLM
+com1 clear                 # reset COM1 dropped-byte counter
 smbus scan
 smbus read <addr7> <reg>
 smbus write <addr7> <reg> <val>
@@ -310,7 +323,8 @@ firmware keeps:
 `post` prints `count`, `last`, age, then both buffers with relative timestamps
 (microseconds from the first sample in that list), ending with `OK`.
 `post clear` resets both buffers and the counters. `status` appends
-`post_count` / `post_last` after the existing fields.
+`post_count` / `post_last`, then `com1_dropped` / `com1_drop_mode`, after
+the existing fields.
 
 Reads of port 0x80 are left unchanged (same as an unclaimed I/O read). RAM
 state does not survive an Xbox power cycle when USB DTR is not held on CDC0,
@@ -331,7 +345,7 @@ If `count` stays 0, POST writes are not reaching the Modxo LPC path.
 ### Host protocol unit test
 
 ```bash
-cmake -S host -B build-host && cmake --build build-host && ./build-host/oob_protocol_test
+cmake -S host -B build-host && cmake --build build-host && ctest --test-dir build-host --output-on-failure
 ```
 
 ### Hardware test checklist (not run in CI)
@@ -341,7 +355,7 @@ cmake -S host -B build-host && cmake --build build-host && ./build-host/oob_prot
 3. `picocom /dev/modxo-ctl` → `help` → expect command list.
 4. `smbus scan` → expect **0x10** (PIC). Often also **0x45** (video encoder) and/or **0x4C** / **0x54** (temp / other). Exact set varies by revision.
 5. `smbus read 0x10 0x01` → PIC version (do this **before** any reset/cycle/off).
-6. `status` → PIC version / temps if reachable; heartbeat + LPC age fields present; optional `post_count` / `post_last` at the end.
+6. `status` → PIC version / temps if reachable; heartbeat + LPC age fields present; `post_count` / `post_last` / `com1_dropped` at the end.
 7. With Xbox running, confirm `lpc_age_ms` stays small; freeze the box (or pull LPC activity) and watch age grow / optional `HB-STALE`.
 8. Boot (or warm-reset) the Xbox, then `post` → expect `count` > 0 and first/recent code lists if the BIOS writes port 0x80 over LPC. `post clear` then `post` → empty buffers.
 9. Only after scan+version look sane: `reset CONFIRM` (or `cycle` / `off`) and verify Xbox reacts. `reset` without `CONFIRM` must be rejected.

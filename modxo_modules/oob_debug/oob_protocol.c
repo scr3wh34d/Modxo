@@ -18,6 +18,7 @@ hardware.
 #include <pico/stdlib.h>
 #include <modxo_pinout.h>
 #include <post_capture.h>
+#include <uart_16550.h>
 #ifndef XBOX_SMBUS_SDA
 #define XBOX_SMBUS_SDA EXPANSION_PORT_I2C_SDA
 #endif
@@ -115,6 +116,8 @@ static void fill_help(oob_cmd_result_t *out)
              "  hb-stale <ms>     (0 disables unsolicited HB-STALE)\r\n"
              "  post             (dump port 0x80 POST capture)\r\n"
              "  post clear       (reset first+recent buffers)\r\n"
+             "  com1             (COM1 drop counters + UART regs)\r\n"
+             "  com1 clear       (reset COM1 dropped-byte counter)\r\n"
              "  smbus scan\r\n"
              "  smbus read <addr7> <reg>\r\n"
              "  smbus write <addr7> <reg> <val>\r\n"
@@ -204,7 +207,7 @@ static void fill_status(oob_cmd_result_t *out)
     smbus_result_t rc = smbus_read_byte(XBOX_PIC_ADDR, PIC_REG_TEMP_CPU, &tcpu);
     smbus_result_t ra = smbus_read_byte(XBOX_PIC_ADDR, PIC_REG_TEMP_AMB, &tamb);
 
-    /* Append post_* only; keep prior fields/order for oob.py parsers. */
+    /* Append new fields only at the end; keep prior order for oob.py parsers. */
     snprintf(out->reply, sizeof(out->reply),
              "OK status\r\n"
              "  pic_version=0x%02X (%s)\r\n"
@@ -212,15 +215,30 @@ static void fill_status(oob_cmd_result_t *out)
              "  heartbeat_port=0x%04X last=0x%02X age_ms=%u have=%u\r\n"
              "  lpc_age_ms=%u hb_stale_ms=%u\r\n"
              "  smbus_pins=GP%u/GP%u (open-drain, no pico pull-ups)\r\n"
-             "  post_count=%u post_last=0x%02X\r\n",
+             "  post_count=%u post_last=0x%02X\r\n"
+             "  com1_dropped=%u com1_drop_mode=%u\r\n",
              pic_ver, smbus_err_str(rv),
              tcpu, smbus_err_str(rc), tamb, smbus_err_str(ra),
              LPC_HEARTBEAT_PORT, hb->last_value, hb_age, (unsigned)hb->have_write,
              lpc_age, hb->stale_timeout_ms,
              (unsigned)XBOX_SMBUS_SDA, (unsigned)XBOX_SMBUS_SCL,
-             post->count, post->last_code);
+             post->count, post->last_code,
+             (unsigned)uart_16550_get_dropped_bytes(),
+             (unsigned)uart_16550_get_drop_mode());
     out->ok = true;
     out->needs_smbus = true;
+}
+
+static void fill_com1(oob_cmd_result_t *out)
+{
+    uart_16550_regs_t r;
+    uart_16550_get_regs(&r);
+    snprintf(out->reply, sizeof(out->reply),
+             "OK com1 dropped=%u drop_mode=%u\r\n"
+             "  LCR=0x%02X IER=0x%02X FCR=0x%02X DLL=0x%02X DLM=0x%02X\r\n",
+             (unsigned)r.dropped_bytes, (unsigned)r.drop_mode,
+             r.lcr, r.ier, r.fcr, r.dll, r.dlm);
+    out->ok = true;
 }
 
 static void fill_heartbeat(oob_cmd_result_t *out)
@@ -302,6 +320,13 @@ static void fill_post(oob_cmd_result_t *out)
              "first n=0: \r\n"
              "recent n=0: \r\n"
              "OK\r\n");
+    out->ok = true;
+}
+static void fill_com1(oob_cmd_result_t *out)
+{
+    snprintf(out->reply, sizeof(out->reply),
+             "OK com1 dropped=0 drop_mode=0\r\n"
+             "  LCR=0x00 IER=0x00 FCR=0x00 DLL=0x00 DLM=0x00\r\n");
     out->ok = true;
 }
 static void do_scan(oob_cmd_result_t *out)
@@ -404,6 +429,31 @@ bool oob_parse_and_dispatch(const char *line, oob_cmd_result_t *out, bool execut
             return true;
         }
         snprintf(out->reply, sizeof(out->reply), "ERR usage: post | post clear\r\n");
+        out->ok = false;
+        return true;
+    }
+
+    if (match_cmd(&p, "com1")) {
+        if (*p == '\0') {
+            if (execute) {
+                fill_com1(out);
+            } else {
+                snprintf(out->reply, sizeof(out->reply), "OK com1\r\n");
+                out->ok = true;
+            }
+            return true;
+        }
+        if (match_cmd(&p, "clear")) {
+            if (execute) {
+#ifndef OOB_HOST_TEST
+                uart_16550_clear_dropped_bytes();
+#endif
+            }
+            snprintf(out->reply, sizeof(out->reply), "OK com1 clear\r\n");
+            out->ok = true;
+            return true;
+        }
+        snprintf(out->reply, sizeof(out->reply), "ERR usage: com1 | com1 clear\r\n");
         out->ok = false;
         return true;
     }

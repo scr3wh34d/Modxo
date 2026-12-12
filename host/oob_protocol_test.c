@@ -71,6 +71,14 @@ int main(void)
     expect_true("post bad subcmd", oob_parse_and_dispatch("post foo", &r, false));
     expect_true("post bad not ok", !r.ok);
 
+    expect_true("com1 recognized", oob_parse_and_dispatch("com1", &r, false));
+    expect_true("com1 ok", r.ok);
+    expect_true("com1 clear recognized", oob_parse_and_dispatch("com1 clear", &r, true));
+    expect_true("com1 clear ok", r.ok);
+    expect_contains("com1 clear text", r.reply, "OK com1 clear");
+    expect_true("com1 bad subcmd", oob_parse_and_dispatch("com1 foo", &r, false));
+    expect_true("com1 bad not ok", !r.ok);
+
     if (failures) {
         printf("%d failure(s)\n", failures);
         return 1;
