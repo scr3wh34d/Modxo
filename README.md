@@ -281,6 +281,20 @@ DTR with no reader therefore no longer hangs the console; log bytes are
 dropped instead. `status` reports `com1_dropped` / `com1_drop_mode`; `com1`
 / `com1 clear` show or reset the counters.
 
+When a drop episode ends and at least one guest byte was lost, Modxo inserts
+one ASCII gap marker into the CDC0 stream **before** the next guest byte:
+
+```
+\r\n[modxo: dropped N bytes]\r\n
+```
+
+`N` is that episode’s count only (a re-stall before the marker fits keeps
+counting into the same episode so one later marker covers the combined
+total). If there is not enough TX room for the whole marker, the guest sees
+THRE clear until it fits; the marker is never split across writes. Episodes
+that drop 0 bytes emit nothing. A deferred RAM spill buffer for dropped
+payload was considered and is **not** implemented yet.
+
 ### Control protocol (line-based text on CDC1)
 
 ```

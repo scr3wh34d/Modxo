@@ -34,6 +34,14 @@ Host unit tests and the firmware glue both use this.
 #define UART16550_IIR_NO_INT 0x01u
 #define UART16550_IIR_FIFOS_ENABLED 0xC0u
 
+/*
+ * Gap marker: "\r\n[modxo: dropped N bytes]\r\n"
+ * Prefix 18 + up to 10 decimal digits + suffix 9 = 37 max.
+ */
+#define UART16550_MARKER_BUF_SIZE 40u
+#define UART16550_MARKER_PREFIX_LEN 18u /* \r\n[modxo: dropped  */
+#define UART16550_MARKER_SUFFIX_LEN 9u  /*  bytes]\r\n */
+
 typedef struct {
     uint8_t ier;
     uint8_t fcr;
@@ -46,28 +54,52 @@ typedef struct {
 
     /* TX FIFO full-grace / drop state (LPC IRQ must stay O(1)). */
     bool drop_mode;
-    uint32_t dropped_bytes;
-    uint32_t tx_full_since_us; /* 0 = TX not currently tracked as full */
+    uint32_t dropped_bytes;     /* cumulative (status / com1) */
+    uint32_t episode_dropped;   /* this gap only; feeds marker N */
+    bool marker_pending;        /* emit marker before next guest byte */
+    uint32_t tx_full_since_us;  /* 0 = TX not currently tracked as full */
     uint32_t grace_us;
-    uint32_t tx_bufsize;       /* CFG_TUD_CDC_TX_BUFSIZE on device */
+    uint32_t tx_bufsize;        /* CFG_TUD_CDC_TX_BUFSIZE on device */
 } uart16550_state_t;
+
+/* Result of an O(1) TX poll on LSR read or before a THR write. */
+typedef struct {
+    uint8_t lsr_tx; /* THRE/TEMT only */
+    bool emit_marker;
+    char marker[UART16550_MARKER_BUF_SIZE];
+    uint8_t marker_len;
+} uart16550_tx_poll_t;
+
+typedef enum {
+    UART16550_THR_ACCEPT = 0, /* hand guest byte to CDC */
+    UART16550_THR_REFUSE,     /* backpressure; do not count */
+    UART16550_THR_DROP        /* drop guest byte; counted */
+} uart16550_thr_action_t;
 
 void uart16550_state_init(uart16550_state_t *s, uint32_t tx_bufsize, uint32_t grace_us);
 
 /* Compute IIR for a read of 0x3FA. No SERIRQ from this UART yet → never pending. */
 uint8_t uart16550_compute_iir(const uart16550_state_t *s);
 
-/*
- * Update drop/grace from current TX free space and return LSR TX bits
- * (THRE/TEMT only). Caller ORs in DR separately.
- */
-uint8_t uart16550_lsr_tx_bits(uart16550_state_t *s, uint32_t write_avail, uint32_t now_us);
+/* Exact on-wire length of the gap marker for a given episode N. */
+uint8_t uart16550_marker_len_for(uint32_t n);
+
+/* Format marker for N into buf; returns length (0 if N==0 or buf too small). */
+uint8_t uart16550_format_marker(uint32_t n, char *buf, uint8_t bufsize);
 
 /*
- * Decide what a THR write should do when DLAB is clear.
- * Returns true if the byte should be handed to the host CDC write path.
- * Returns false if the byte is dropped (counted when drop_mode) or refused.
+ * Update drop/grace/marker state from current TX free space.
+ * If a whole marker fits, sets emit_marker and fills marker[] for the glue
+ * to write once (no split). Glue must call uart16550_marker_committed()
+ * after a successful CDC write of that buffer.
  */
-bool uart16550_thr_accept(uart16550_state_t *s, uint32_t write_avail);
+void uart16550_tx_poll(uart16550_state_t *s, uint32_t write_avail, uint32_t now_us,
+                       uart16550_tx_poll_t *out);
+
+/* After glue writes the marker from a poll result. */
+void uart16550_marker_committed(uart16550_state_t *s);
+
+/* THR write decision after any pending marker has been handled for this avail. */
+uart16550_thr_action_t uart16550_thr_action(uart16550_state_t *s, uint32_t write_avail);
 
 void uart16550_clear_dropped(uart16550_state_t *s);

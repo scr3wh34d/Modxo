@@ -44,6 +44,28 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 static uart16550_state_t uart_state;
 
+/*
+ * If a whole gap marker fits, write it in one CDC call then commit.
+ * Returns updated write_available (after flush when a marker was sent).
+ */
+static uint32_t uart_try_gap_marker(uint32_t avail, uint32_t now_us, uint8_t *lsr_tx)
+{
+    uart16550_tx_poll_t poll;
+
+    uart16550_tx_poll(&uart_state, avail, now_us, &poll);
+    if (poll.emit_marker && poll.marker_len > 0) {
+        tud_cdc_write(poll.marker, poll.marker_len);
+        tud_cdc_write_flush();
+        uart16550_marker_committed(&uart_state);
+        avail = tud_cdc_write_available();
+        uart16550_tx_poll(&uart_state, avail, now_us, &poll);
+    }
+    if (lsr_tx) {
+        *lsr_tx = poll.lsr_tx;
+    }
+    return avail;
+}
+
 static void uart_16550_port_write(uint16_t address, uint8_t *data)
 {
     if (!tud_cdc_connected()) {
@@ -55,9 +77,13 @@ static void uart_16550_port_write(uint16_t address, uint8_t *data)
         if (uart_state.lcr & UART16550_LCR_DLAB) {
             /* Divisor latch low — never send to the host as data. */
             uart_state.dll = *data;
-        } else if (uart16550_thr_accept(&uart_state, tud_cdc_write_available())) {
-            tud_cdc_write(data, 1);
-            tud_cdc_write_flush();
+        } else {
+            uint32_t now = time_us_32();
+            uint32_t avail = uart_try_gap_marker(tud_cdc_write_available(), now, NULL);
+            if (uart16550_thr_action(&uart_state, avail) == UART16550_THR_ACCEPT) {
+                tud_cdc_write(data, 1);
+                tud_cdc_write_flush();
+            }
         }
         break;
     case 0x3F9:
@@ -114,13 +140,12 @@ static void uart_16550_port_read(uint16_t address, uint8_t *data)
             *data = uart_state.mcr;
             break;
         case 0x3FD: {
-            /* Non-blocking TX: grace then report empty so guest cannot hang. */
-            uint32_t avail = tud_cdc_write_available();
-            uint8_t lsr = uart16550_lsr_tx_bits(&uart_state, avail, time_us_32());
+            uint8_t lsr_tx = 0;
+            (void)uart_try_gap_marker(tud_cdc_write_available(), time_us_32(), &lsr_tx);
+            *data = lsr_tx;
             if (tud_cdc_available()) {
-                lsr |= UART16550_LSR_DR;
+                *data |= UART16550_LSR_DR;
             }
-            *data = lsr;
             break;
         }
         case 0x3FE:
