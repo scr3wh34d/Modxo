@@ -322,7 +322,7 @@ cmake -S host -B build-host && cmake --build build-host && ./build-host/oob_prot
 8. Only after scan+version look sane: `reset CONFIRM` (or `cycle` / `off`) and verify Xbox reacts. `reset` without `CONFIRM` must be rejected.
 9. Confirm COM1 (`/dev/modxo`) SuperIO bridge still works independently of the control port.
 
-**Hardware-validated** on a Modxo V3 carrier + RP2040-Zero with PrometheOS layered: `smbus scan`, PIC temperature reads, `reset CONFIRM`, `cycle CONFIRM` and `off CONFIRM` work. Not yet specifically validated: arbitration under heavy MCPX traffic.
+**Hardware-validated** on an Xbox v1.0 only, with a Modxo V3 carrier + RP2040-Zero and PrometheOS layered: `smbus scan`, PIC temperature reads, `reset CONFIRM`, `cycle CONFIRM` and `off CONFIRM` work. Not yet validated: other Xbox revisions (v1.1–v1.6), and arbitration under heavy MCPX traffic.
 
 ## Known bugs
 
