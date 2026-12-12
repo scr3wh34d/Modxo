@@ -63,6 +63,14 @@ int main(void)
     expect_true("hb-stale parse", oob_parse_and_dispatch("hb-stale 3000", &r, false));
     expect_true("hb-stale ok", r.ok);
 
+    expect_true("post recognized", oob_parse_and_dispatch("post", &r, false));
+    expect_true("post ok", r.ok);
+    expect_true("post clear recognized", oob_parse_and_dispatch("post clear", &r, true));
+    expect_true("post clear ok", r.ok);
+    expect_contains("post clear text", r.reply, "OK post clear");
+    expect_true("post bad subcmd", oob_parse_and_dispatch("post foo", &r, false));
+    expect_true("post bad not ok", !r.ok);
+
     if (failures) {
         printf("%d failure(s)\n", failures);
         return 1;

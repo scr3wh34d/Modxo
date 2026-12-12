@@ -17,6 +17,7 @@ hardware.
 #ifndef OOB_HOST_TEST
 #include <pico/stdlib.h>
 #include <modxo_pinout.h>
+#include <post_capture.h>
 #ifndef XBOX_SMBUS_SDA
 #define XBOX_SMBUS_SDA EXPANSION_PORT_I2C_SDA
 #endif
@@ -112,6 +113,8 @@ static void fill_help(oob_cmd_result_t *out)
              "  status\r\n"
              "  heartbeat\r\n"
              "  hb-stale <ms>     (0 disables unsolicited HB-STALE)\r\n"
+             "  post             (dump port 0x80 POST capture)\r\n"
+             "  post clear       (reset first+recent buffers)\r\n"
              "  smbus scan\r\n"
              "  smbus read <addr7> <reg>\r\n"
              "  smbus write <addr7> <reg> <val>\r\n"
@@ -119,15 +122,77 @@ static void fill_help(oob_cmd_result_t *out)
              "  cycle CONFIRM    (PIC 0x10 reg 0x02 = 0x40)\r\n"
              "  off CONFIRM      (PIC 0x10 reg 0x02 = 0x80)\r\n"
              "Notes: addr is 7-bit hex/dec; destructive cmds need CONFIRM.\r\n"
-             "Heartbeat LPC port: 0x%04X\r\n",
-             LPC_HEARTBEAT_PORT);
+             "Heartbeat LPC port: 0x%04X; POST LPC port: 0x%04X\r\n",
+             LPC_HEARTBEAT_PORT, 0x0080);
     out->ok = true;
 }
 
 #ifndef OOB_HOST_TEST
+/* Append "CODE@+RELUS " entries; RELUS is us since the first sample in the list. */
+static char *append_post_list(char *p, size_t *left, const post_entry_t *entries, uint8_t n)
+{
+    if (n == 0 || *left == 0) {
+        return p;
+    }
+    uint32_t t0 = entries[0].time_us;
+    for (uint8_t i = 0; i < n; i++) {
+        uint32_t rel = entries[i].time_us - t0;
+        int w = snprintf(p, *left, "%02X@+%u%s",
+                         entries[i].code, rel, (i + 1 < n) ? " " : "");
+        if (w < 0 || (size_t)w >= *left) {
+            *left = 0;
+            return p;
+        }
+        p += w;
+        *left -= (size_t)w;
+    }
+    return p;
+}
+
+static void fill_post(oob_cmd_result_t *out)
+{
+    post_capture_state_t snap;
+    post_capture_snapshot(&snap);
+    uint32_t now = time_us_32();
+    uint32_t age_ms = snap.have_write ? (now - snap.last_write_us) / 1000u : 0xFFFFFFFFu;
+
+    char *p = out->reply;
+    size_t left = sizeof(out->reply);
+    int n = snprintf(p, left,
+                     "OK post count=%u last=0x%02X age_ms=%u\r\n"
+                     "first n=%u: ",
+                     snap.count, snap.last_code, age_ms, snap.first_n);
+    if (n < 0 || (size_t)n >= left) {
+        out->ok = false;
+        return;
+    }
+    p += n;
+    left -= (size_t)n;
+    p = append_post_list(p, &left, snap.first, snap.first_n);
+    if (left < 32) {
+        out->ok = false;
+        return;
+    }
+    n = snprintf(p, left, "\r\nrecent n=%u: ", snap.ring_n);
+    if (n < 0 || (size_t)n >= left) {
+        out->ok = false;
+        return;
+    }
+    p += n;
+    left -= (size_t)n;
+    p = append_post_list(p, &left, snap.ring, snap.ring_n);
+    if (left < 8) {
+        out->ok = false;
+        return;
+    }
+    snprintf(p, left, "\r\nOK\r\n");
+    out->ok = true;
+}
+
 static void fill_status(oob_cmd_result_t *out)
 {
     const heartbeat_state_t *hb = heartbeat_get_state();
+    const post_capture_state_t *post = post_capture_get_state();
     uint32_t now = time_us_32();
     uint32_t hb_age = hb->have_write ? (now - hb->last_write_us) / 1000u : 0xFFFFFFFFu;
     uint32_t lpc_age = (now - hb->last_lpc_activity_us) / 1000u;
@@ -139,18 +204,21 @@ static void fill_status(oob_cmd_result_t *out)
     smbus_result_t rc = smbus_read_byte(XBOX_PIC_ADDR, PIC_REG_TEMP_CPU, &tcpu);
     smbus_result_t ra = smbus_read_byte(XBOX_PIC_ADDR, PIC_REG_TEMP_AMB, &tamb);
 
+    /* Append post_* only; keep prior fields/order for oob.py parsers. */
     snprintf(out->reply, sizeof(out->reply),
              "OK status\r\n"
              "  pic_version=0x%02X (%s)\r\n"
              "  temp_cpu=%u (%s) temp_amb=%u (%s)\r\n"
              "  heartbeat_port=0x%04X last=0x%02X age_ms=%u have=%u\r\n"
              "  lpc_age_ms=%u hb_stale_ms=%u\r\n"
-             "  smbus_pins=GP%u/GP%u (open-drain, no pico pull-ups)\r\n",
+             "  smbus_pins=GP%u/GP%u (open-drain, no pico pull-ups)\r\n"
+             "  post_count=%u post_last=0x%02X\r\n",
              pic_ver, smbus_err_str(rv),
              tcpu, smbus_err_str(rc), tamb, smbus_err_str(ra),
              LPC_HEARTBEAT_PORT, hb->last_value, hb_age, (unsigned)hb->have_write,
              lpc_age, hb->stale_timeout_ms,
-             (unsigned)XBOX_SMBUS_SDA, (unsigned)XBOX_SMBUS_SCL);
+             (unsigned)XBOX_SMBUS_SDA, (unsigned)XBOX_SMBUS_SCL,
+             post->count, post->last_code);
     out->ok = true;
     out->needs_smbus = true;
 }
@@ -225,6 +293,15 @@ static void fill_status(oob_cmd_result_t *out)
 static void fill_heartbeat(oob_cmd_result_t *out)
 {
     snprintf(out->reply, sizeof(out->reply), "OK heartbeat (host-test stub)\r\n");
+    out->ok = true;
+}
+static void fill_post(oob_cmd_result_t *out)
+{
+    snprintf(out->reply, sizeof(out->reply),
+             "OK post count=0 last=0x00 age_ms=4294967295\r\n"
+             "first n=0: \r\n"
+             "recent n=0: \r\n"
+             "OK\r\n");
     out->ok = true;
 }
 static void do_scan(oob_cmd_result_t *out)
@@ -303,6 +380,31 @@ bool oob_parse_and_dispatch(const char *line, oob_cmd_result_t *out, bool execut
         }
         snprintf(out->reply, sizeof(out->reply), "OK hb-stale %u\r\n", ms);
         out->ok = true;
+        return true;
+    }
+
+    if (match_cmd(&p, "post")) {
+        if (*p == '\0') {
+            if (execute) {
+                fill_post(out);
+            } else {
+                snprintf(out->reply, sizeof(out->reply), "OK post\r\n");
+                out->ok = true;
+            }
+            return true;
+        }
+        if (match_cmd(&p, "clear")) {
+            if (execute) {
+#ifndef OOB_HOST_TEST
+                post_capture_clear();
+#endif
+            }
+            snprintf(out->reply, sizeof(out->reply), "OK post clear\r\n");
+            out->ok = true;
+            return true;
+        }
+        snprintf(out->reply, sizeof(out->reply), "ERR usage: post | post clear\r\n");
+        out->ok = false;
         return true;
     }
 

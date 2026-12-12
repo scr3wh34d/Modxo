@@ -70,7 +70,8 @@ typedef struct {
 } heartbeat_state_t;
 
 typedef struct {
-    char reply[512];
+    /* Large enough for `post` dumps of first+recent (64+64) with relative ages. */
+    char reply[2048];
     bool ok;
     bool needs_smbus;
 } oob_cmd_result_t;
@@ -94,4 +95,7 @@ const heartbeat_state_t *heartbeat_get_state(void);
 void heartbeat_set_stale_timeout_ms(uint32_t ms);
 void heartbeat_init(void);
 void oob_control_init(void);
+
+/* Port 0x80 POST capture (see post_capture.h). */
+void post_capture_init(void);
 #endif

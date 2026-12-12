@@ -6,6 +6,7 @@
 add_library(oob_debug STATIC
     ${CMAKE_CURRENT_LIST_DIR}/smbus_bb.c
     ${CMAKE_CURRENT_LIST_DIR}/heartbeat.c
+    ${CMAKE_CURRENT_LIST_DIR}/post_capture.c
     ${CMAKE_CURRENT_LIST_DIR}/oob_protocol.c
     ${CMAKE_CURRENT_LIST_DIR}/oob_control.c
 )

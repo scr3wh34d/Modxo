@@ -176,6 +176,7 @@ static void oob_init(void)
 {
     smbus_bb_init();
     heartbeat_init();
+    post_capture_init();
     oob_control_init();
 }
 

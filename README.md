@@ -277,6 +277,8 @@ help
 status
 heartbeat
 hb-stale <ms>              # 0 disables unsolicited HB-STALE
+post                       # dump port 0x80 POST capture
+post clear                 # reset first + recent buffers
 smbus scan
 smbus read <addr7> <reg>
 smbus write <addr7> <reg> <val>
@@ -295,6 +297,28 @@ Guest (or a BIOS/app) may write a counter to I/O port **`0xDEA0`**
 that write, and ms since any LPC cycle was seen (hang detection without guest
 cooperation). If `hb-stale` is non-zero, the control port emits an unsolicited
 `HB-STALE` line when the heartbeat is older than that timeout.
+
+### POST capture (port 0x80)
+
+Step-0 probe: every LPC I/O **write** to port **`0x80`** is recorded in the
+PIO IRQ (store byte + `time_us_32()` + count only — no USB/`printf`). The
+firmware keeps:
+
+- the **first 64** codes since Modxo boot (fixed buffer; stops when full)
+- a **ring of the last 64** codes
+
+`post` prints `count`, `last`, age, then both buffers with relative timestamps
+(microseconds from the first sample in that list), ending with `OK`.
+`post clear` resets both buffers and the counters. `status` appends
+`post_count` / `post_last` after the existing fields.
+
+Reads of port 0x80 are left unchanged (same as an unclaimed I/O read). RAM
+state does not survive an Xbox power cycle when USB DTR is not held on CDC0,
+because Modxo reboots with the console — boot-time codes are still captured
+while Modxo is up serving the BIOS.
+
+How to use: open `/dev/modxo-ctl`, power on / boot the Xbox, then run `post`.
+If `count` stays 0, POST writes are not reaching the Modxo LPC path.
 
 ### Safety caveats
 
@@ -317,10 +341,11 @@ cmake -S host -B build-host && cmake --build build-host && ./build-host/oob_prot
 3. `picocom /dev/modxo-ctl` → `help` → expect command list.
 4. `smbus scan` → expect **0x10** (PIC). Often also **0x45** (video encoder) and/or **0x4C** / **0x54** (temp / other). Exact set varies by revision.
 5. `smbus read 0x10 0x01` → PIC version (do this **before** any reset/cycle/off).
-6. `status` → PIC version / temps if reachable; heartbeat + LPC age fields present.
+6. `status` → PIC version / temps if reachable; heartbeat + LPC age fields present; optional `post_count` / `post_last` at the end.
 7. With Xbox running, confirm `lpc_age_ms` stays small; freeze the box (or pull LPC activity) and watch age grow / optional `HB-STALE`.
-8. Only after scan+version look sane: `reset CONFIRM` (or `cycle` / `off`) and verify Xbox reacts. `reset` without `CONFIRM` must be rejected.
-9. Confirm COM1 (`/dev/modxo`) SuperIO bridge still works independently of the control port.
+8. Boot (or warm-reset) the Xbox, then `post` → expect `count` > 0 and first/recent code lists if the BIOS writes port 0x80 over LPC. `post clear` then `post` → empty buffers.
+9. Only after scan+version look sane: `reset CONFIRM` (or `cycle` / `off`) and verify Xbox reacts. `reset` without `CONFIRM` must be rejected.
+10. Confirm COM1 (`/dev/modxo`) SuperIO bridge still works independently of the control port.
 
 **Hardware-validated** on an Xbox v1.0 only, with a Modxo V3 carrier + RP2040-Zero and PrometheOS layered: `smbus scan`, PIC temperature reads, `reset CONFIRM`, `cycle CONFIRM` and `off CONFIRM` work. Not yet validated: other Xbox revisions (v1.1–v1.6), and arbitration under heavy MCPX traffic.
 
