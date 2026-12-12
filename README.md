@@ -222,21 +222,44 @@ This does **not** drive `LRESET#` and does **not** use the Pico 1200-baud
 BOOTSEL trick for Xbox power control. Power commands go to the Xbox PIC over
 SMBus (same register values PrometheOS/Cerbios use via `HalWriteSMBusValue`).
 
-### Wiring (Modxo V3 / RP2040-Tiny style)
+### Wiring (Modxo V3 carrier + RP2040-Zero)
 
-Owner-wired (already present on the target hardware this feature targets):
+The OOB port needs the Xbox SMBus brought to two RP2040 pins. A stock
+modzvilleusa V3 carrier does **not** do this for you: LPC header pins 13/14
+are routed only to the carrier's "XB I2C" JST-SH connector (pins 2/3), not
+to the RP2040. You have to add two wires.
 
-| Xbox LPC header | Signal        | RP2040 GPIO | Notes                                      |
-|-----------------|---------------|-------------|--------------------------------------------|
-| Pin 14          | SMBus SDA     | GP12        | i2c0 SDA / Modxo expansion port            |
-| Pin 13          | SMBus SCL     | GP13        | i2c0 SCL / Modxo expansion port            |
-| GND             | Ground        | header GND  | Shared ground                              |
+| Xbox LPC header | Signal    | XB I2C connector | RP2040 GPIO | RP2040-Zero pad (USB-C at top) |
+|-----------------|-----------|------------------|-------------|--------------------------------|
+| Pin 14          | SMBus SDA | pin 2            | GP12        | bottom edge, 2nd from left     |
+| Pin 13          | SMBus SCL | pin 3            | GP13        | bottom edge, leftmost          |
+| GND             | Ground    | –                | GND         | already shared via the header  |
 
-- Do **not** enable pull-ups on the Pico; the Xbox SMBus already has pull-ups to 3.3V.
-- Firmware uses a **bit-banged open-drain multi-master** (not the HW I2C block): checks bus idle before START, detects arbitration loss / bus errors, retries with backoff, and always releases the lines. Hardware I2C on RP2040 is a poor fit for polite second-master use on a live MCPX bus; PIO SMs are already consumed by LPC/serirq/WS2812.
-- On boards where GP12/GP13 are the expansion I2C port, the expansion HW I2C driver refuses to claim those pins while OOB owns them (LCD on GP14/15 i2c1 is unaffected).
+Steps:
 
-Default pin mapping follows each board's `EXPANSION_PORT_I2C_*` pins (overridable via `XBOX_SMBUS_SDA` / `XBOX_SMBUS_SCL` in the board cmake).
+1. Run a short insulated wire from header pin 14 (or XB I2C pin 2) to the
+   GP12 pad, and from header pin 13 (or XB I2C pin 3) to the GP13 pad.
+2. **Before** fitting the board, check with a meter (Xbox unpowered):
+   - pin 14 ↔ GND and pin 13 ↔ GND: open (no beep);
+   - pin 14 ↔ pin 13: open;
+   - pin 14 ↔ GP12 and pin 13 ↔ GP13: continuity.
+   A short on SDA or SCL can keep the Xbox from booting at all.
+3. Flash the firmware and confirm two CDC ports enumerate (see checklist below).
+
+Notes:
+
+- Do **not** enable pull-ups on the RP2040; the Xbox SMBus already has
+  pull-ups to 3.3V.
+- If the console still won't boot, rule out the console side too: check
+  that every LPC header pin is seated at the same height and that nearby
+  surface-mount parts are intact.
+- Firmware uses a **bit-banged open-drain multi-master** (not the HW I2C
+  block): checks bus idle before START, detects arbitration loss / bus
+  errors, retries with backoff, and always releases the lines.
+- GP12/GP13 are the Zero's expansion I2C pins; the expansion HW I2C driver
+  refuses to claim them while OOB owns them (LCD on GP14/15 is unaffected).
+- Other boards: pins follow each board's `EXPANSION_PORT_I2C_*` defaults,
+  overridable via `XBOX_SMBUS_SDA` / `XBOX_SMBUS_SCL` in the board cmake.
 
 ### USB interfaces
 
