@@ -165,9 +165,6 @@ git submodule update --init --recursive
 
 ### Docker
 
-   > [!WARNING]
-   > The Docker method is currently not working. Consider using VScode.
-
 #### Setup
 
 Build your base docker image with
@@ -178,15 +175,17 @@ docker build -t modxo-builder .
 
 #### Firmware Build
 
+Compose services use profiles, so pass `--profile` (or the matching profile env) when running:
+
 ```
-docker compose run --rm builder
+docker compose --profile builder run --rm builder
 ```
 
 Output will be `out/modxo_[pinout].uf2`
 
 There are also some extra parameters that can be passed to the build script:
 
-- MODXO_PINOUT=`official_pico` | `yd_rp2040` | `rp2040_zero` | `xiao_rp2040` - Default is `official_pico`.
+- MODXO_PINOUT=`official_pico` | `official_pico2` | `yd_rp2040` | `rp2040_zero_tiny` | `xiao_rp2040` | `r3mux` | `weact_rp2350b` - Default is `official_pico`.
 
 - CLEAN=`y`: triggers a clean build. Default is disabled.
 
@@ -195,11 +194,11 @@ There are also some extra parameters that can be passed to the build script:
 *Examples:*
 
 ```
-MODXO_PINOUT=rp2040_zero BUILD_TYPE=Release docker compose run --rm builder
+MODXO_PINOUT=rp2040_zero_tiny BUILD_TYPE=Release docker compose --profile builder run --rm builder
 ```
 
 ```
-CLEAN MODXO_PINOUT=yd_rp2040 docker compose run --rm builder
+CLEAN=y MODXO_PINOUT=yd_rp2040 docker compose --profile builder run --rm builder
 ```
 
 #### Packing Bios locally
@@ -207,7 +206,7 @@ CLEAN MODXO_PINOUT=yd_rp2040 docker compose run --rm builder
 Place your bios file named `bios.bin` in this directory or place any bios files (regardless of their name) in the bios directory
 
 ```
-docker compose run --rm bios2uf2
+docker compose --profile bios2uf2 run --rm bios2uf2
 ```
 
 ---
@@ -375,7 +374,7 @@ cmake -S host -B build-host && cmake --build build-host && ctest --test-dir buil
 9. Only after scan+version look sane: `reset CONFIRM` (or `cycle` / `off`) and verify Xbox reacts. `reset` without `CONFIRM` must be rejected.
 10. Confirm COM1 (`/dev/modxo`) SuperIO bridge still works independently of the control port.
 
-**Hardware-validated** on an Xbox v1.0 only, with a Modxo V3 carrier + RP2040-Zero and PrometheOS layered: `smbus scan`, PIC temperature reads, `reset CONFIRM`, `cycle CONFIRM` and `off CONFIRM` work. Not yet validated: other Xbox revisions (v1.1–v1.6), and arbitration under heavy MCPX traffic.
+**Hardware-validated** on an Xbox v1.0 only, with a Modxo V3 carrier + RP2040-Zero and PrometheOS layered: `smbus scan`, PIC temperature reads, `reset CONFIRM`, `cycle CONFIRM` and `off CONFIRM` work (re-checked on the current OOB firmware build). Not yet validated: other Xbox revisions (v1.1–v1.6), and arbitration under heavy MCPX traffic.
 
 ## Known bugs
 

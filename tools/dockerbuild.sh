@@ -9,19 +9,16 @@ rm -rf "$BUILD_DIR/*"
 mkdir -p "$OUT_DIR"
 
 cd "$BUILD_DIR"
-CMAKE_OUTPUT=$(cmake -DMODXO_PINOUT=$MODXO_PINOUT -DCMAKE_BUILD_TYPE=$BUILD_TYPE .. 2>&1 | tee /dev/tty)
+# Quote pinout/build-type so empty env vars do not break cmake argv parsing.
+CMAKE_OUTPUT=$(cmake -DMODXO_PINOUT="${MODXO_PINOUT}" -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" .. 2>&1 | tee /dev/tty)
 BOARD=$(echo "$CMAKE_OUTPUT" | sed -n 's/^-- Building for \([^ .]*\)\.$/\1/p')
 
-if [ $CLEAN == 'y' ]; then
+# Quote CLEAN — unquoted empty CLEAN makes `[ == y ]` a shell syntax error.
+if [ "${CLEAN}" = "y" ]; then
     make clean
 fi
 
 make -j
-if [ $? -ne 0 ]; then
-    echo "Build failed"
-    exit 1
-fi
-
 if [ $? -ne 0 ]; then
     echo "Build failed"
     exit 1
