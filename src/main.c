@@ -182,10 +182,15 @@ void register_handlers()
     modxo_register_handler(&LPC47M152_hdlr);
     modxo_register_handler(&uart_16550_hdlr);
     modxo_register_handler(&config_nvm_hdlr);
-    modxo_register_handler(&ws2812_hdlr);
+    /* serirq must claim pio1 instruction slot 0 before ws2812: the passive LPC
+     * tap (lpc_tap.pio, 25 instrs) needs serirq's 7-instr program at the bottom
+     * of pio1 IMEM so that suspending ws2812 frees 25 contiguous slots (25+7=32).
+     * If ws2812 loaded first, serirq would sit mid-array and pio_can_add_program
+     * could never fit the tap program. */
     if(MODXO_VARIANT != MODXO_VARIANT_R3MUX) {
         modxo_register_handler(&serirq_hdlr);
     }
+    modxo_register_handler(&ws2812_hdlr);
     modxo_register_handler(&legacy_display_hdlr);
     modxo_register_handler(&oob_debug_hdlr);
 }
