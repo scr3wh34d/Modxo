@@ -52,7 +52,9 @@ def test_parse_io_log_and_stateful_symbols() -> None:
 def test_decode_tap_records_io_mem_and_unclaimed() -> None:
     dec = lpc_decode.PortSymbolDecoder()
     meta_iow = (0x2 << 28) | (0xA << 24) | (0x5 << 20) | (0xF << 16) | (0xF << 12) | (0x0 << 8) | (0xF << 4) | 0xF
-    c_iow = lpc_decode.decode_tap_record(0, 0x00000080, meta_iow, dec)
+    # lpc_tap.pio samples 9 nibbles; the CT/DR pad nibble spills off the ISR and
+    # the 16-bit port lands at word0[31:16].
+    c_iow = lpc_decode.decode_tap_record(0, 0x00800000, meta_iow, dec)
     assert c_iow.cyc_name == "IO_W"
     assert c_iow.addr == 0x0080
     assert c_iow.data == 0x5A
@@ -69,7 +71,7 @@ def test_decode_tap_records_io_mem_and_unclaimed() -> None:
     assert c_memr.symbol == "BIOS_FLASH"
 
     meta_uncl = (0x0 << 28) | 0x0FFFFFFF
-    c_uncl = lpc_decode.decode_tap_record(2, 0x00000123, meta_uncl, dec)
+    c_uncl = lpc_decode.decode_tap_record(2, 0x01230000, meta_uncl, dec)
     assert c_uncl.claimed is False
     assert c_uncl.data is None
 

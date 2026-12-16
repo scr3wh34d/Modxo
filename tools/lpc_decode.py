@@ -327,7 +327,10 @@ def decode_tap_record(idx: int, addr: int, meta: int, dec: PortSymbolDecoder | N
     sym = ""
     note = ""
     if not is_mem:
-        addr &= 0xFFFF
+        # lpc_tap.pio captures 9 nibbles starting at the MCPX's post-CT/DR pad
+        # clock; the pad spills off the 32-bit ISR, so the 16-bit IO port lands
+        # at word0[31:16]. MEM words are right-aligned 32-bit addresses.
+        addr = (addr >> 16) & 0xFFFF
         if dec is not None and data is not None:
             sym, note = dec.symbol(addr, data, is_write)
     else:

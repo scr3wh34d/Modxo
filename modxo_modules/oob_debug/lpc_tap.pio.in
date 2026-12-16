@@ -3,52 +3,69 @@
 ;
 ; Passive full-cycle LPC bus tap on PIO1 (Phase 2 / Option B).
 ; Strictly input-only: NEVER drives LAD/LCLK/LFRAME (pio0 retains pin ownership).
-; Fits in 25 instructions so pio1 SM2 (serirq, 7 instructions) stays active (25+7=32).
+; 17 instructions: coexists with serirq (7 instructions) on pio1 with room to spare
+; (ws2812 is suspended for the duration of a capture).
+;
+; Trigger uses neither LFRAME nor the START field:
+;  - Xbox revisions 1.0-1.5 never drive LFRAME at the LPC header, so an
+;    LFRAME-gated trigger free-runs on those boards (~2M phantom records/s).
+;  - On the same boards LAD idles at 0101 -- the same nibble as START -- so a
+;    START-value trigger also free-runs (observed as CYC_5/0x55555555 floods).
+; The reliable anchor is the CT/DR field itself: real cycles always carry
+; CT/DR in {0,2,4,6} with bit0 low, while idle 0101, TAR 1111 and START 0101
+; all have bit0 high. The scan below samples every LCLK-low nibble through the
+; (synchronized) input path -- the same sample is used for the bit0 check and
+; for the record's CT/DR, so check and capture can never disagree by a clock.
+; SYNC-wait clocks (0000, driven by the slave while it prepares a response)
+; also qualify and produce one identifiable junk record mid-cycle; the leading
+; record of every cycle is always correctly aligned.
+;
+; Address capture is always 8 nibbles: the MCPX zero-extends 16-bit IO ports
+; into the 32-bit LPC address field on the wire (an LSR poll arrives as
+; 0x000003FD), so the host masks IO ports with 0xFFFF (lpc_decode.py already
+; does) and MEM cycles keep their full 32-bit address.
 ;
 ; Emits two 32-bit words per LPC cycle into RX FIFO (consumed via DMA):
-;   Word 0: Address (16-bit for IO cycles, 32-bit for Memory/Flash cycles)
-;   Word 1: [31:28] = CYCTYPE+DIR nibble (0=IO_R, 2=IO_W, 4=MEM_R, 6=MEM_W)
+;   Word 0: the 8-nibble address field verbatim, right-aligned.
+;           (IO cycles may hold TAR/SYNC junk in [31:16] if the host only
+;            drives 4 address nibbles; the host masks IO ports to 16 bits.)
+;   Word 1: [31:28] = CT/DR nibble (0=IO_R, 2=IO_W, 4=MEM_R, 6=MEM_W)
 ;           [27:0]  = 7 post-address LAD[3:0] nibbles verbatim on the wire:
 ;                     Write: [DATA_LO, DATA_HI, TAR0, TAR1, SYNC0, SYNC1, TAR2]
 ;                     Read:  [TAR0, TAR1, SYNC..., DATA_LO, DATA_HI, ...]
 
 .program lpc_tap
-.define public LCLK_PIN   @LPC_CLK@
-.define public LFRAME_PIN @LPC_LFRAME@
+.define public LCLK_PIN @LPC_CLK@
 
 .wrap_target
-wait_lframe:
-    wait 0 gpio LFRAME_PIN      ; 0: wait for LFRAME# asserted (low)
-    wait 0 gpio LCLK_PIN        ; 1: align to START clock low
-    wait 1 gpio LCLK_PIN        ; 2: finish START clock
-
-    wait 0 gpio LCLK_PIN        ; 3: sample CYCTYPE+DIR on LCLK low
-    in pins, 4                  ; 4: ISR = CYCTYPE+DIR (ISR was 0 from prior push)
-    mov y, isr                  ; 5: save CYCTYPE+DIR in Y
-    mov osr, isr                ; 6: copy to OSR (shift right, 32 bits remaining)
-    out null, 2                 ; 7: discard bits [1:0]
-    out x, 1                    ; 8: X = bit [2] (0=IO, 1=MEM); OSR still !empty
-    mov isr, null               ; 9: clear ISR for address nibbles
-    wait 1 gpio LCLK_PIN        ; 10: finish CYCTYPE clock
-    jmp !x is_io                ; 11: IO -> 4 address nibbles
-    set x, 7                    ; 12: MEM -> 8 address nibbles
-    jmp nibble_loop             ; 13
-is_io:
-    set x, 3                    ; 14: IO -> 4 address nibbles
+scan:
+    wait 0 gpio LCLK_PIN        ; 0: sample point (LCLK low)
+    mov y, pins                 ; 1: Y[3:0] = candidate CT/DR nibble (synced)
+    mov osr, y                  ; 2
+    out x, 1                    ; 3: X = CT/DR bit0
+    jmp !x capture              ; 4: bit0 low -> real CT/DR clock -> capture
+    jmp scan                    ; 5: idle 0101 / START / TAR -> next clock
+capture:
+    set x, 8                    ; 6: 9 address nibbles: the MCPX pads CT/DR with an
+                                ;    extra 0000 clock, so the first sample is that
+                                ;    pad and spills off the 32-bit ISR -- word0
+                                ;    ends up [31:16]=16-bit port / full 32-bit MEM
+                                ;    address, right-aligned either way.
+    wait 1 gpio LCLK_PIN        ; 7: consume the rest of the CT/DR clock (synced rise)
 nibble_loop:
-    wait 0 gpio LCLK_PIN        ; 15
-    in pins, 4                  ; 16: shift 4 bits left into ISR
-    wait 1 gpio LCLK_PIN        ; 17
-    jmp x-- nibble_loop         ; 18
-    push noblock                ; 19: Word 0 (addr) or Word 1 (tail); clears ISR
-    jmp !osre do_tail           ; 20: Phase 0 -> do_tail; Phase 1 -> wrap
+    wait 0 gpio LCLK_PIN        ; 8: synced fall of the next address clock
+    in pins, 4                  ; 9: shift 4 bits left into ISR
+    wait 1 gpio LCLK_PIN        ; 10
+    jmp x-- nibble_loop         ; 11
+    push noblock                ; 12: word 0 (address); clears ISR
+    jmp !osre do_tail           ; 13: phase 0 -> do_tail; phase 1 -> wrap
 .wrap
 do_tail:
-    out null, 32                ; 21: mark OSR empty for Phase 1
-    in y, 4                     ; 22: Word 1[31:28] = CYCTYPE+DIR
-    set x, 6                    ; 23: 7 post-address nibbles (28 bits)
-    jmp nibble_loop             ; 24
-
+    out null, 32                ; 14: mark OSR empty for phase 1
+    in y, 4                     ; 15: word 1[31:28] = CT/DR
+    set x, 6                    ; 16: 7 post-address nibbles
+    wait 1 gpio LCLK_PIN        ; 17: consume the rest of the last address clock
+    jmp nibble_loop             ; 18
 % c-sdk {
 #include <hardware/pio.h>
 #include <modxo_pinout.h>
@@ -61,9 +78,10 @@ static inline void lpc_tap_program_init(PIO pio, uint sm, uint offset) {
     sm_config_set_in_shift(&c, false, false, 32);
     sm_config_set_out_shift(&c, true, false, 32);
 
-    /* Strictly passive input sampling: NEVER call pio_gpio_init(pio1, ...) on LPC pins! */
+    /* Strictly passive input sampling: NEVER call pio_gpio_init(pio1, ...) on LPC pins!
+     * No jmp pin: the CT/DR bit0 test uses the same synced `mov y, pins` sample as
+     * the record itself. LFRAME is deliberately unused (never driven on v1.0-1.5). */
     sm_config_set_in_pins(&c, LPC_LAD_START);
-    sm_config_set_jmp_pin(&c, LPC_LFRAME);
     sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_RX);
     sm_config_set_clkdiv(&c, 1.0f);
 
