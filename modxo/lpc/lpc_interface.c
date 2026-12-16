@@ -76,26 +76,45 @@ static const char *LPC_OP_STRINGS[LPC_OP_TOTAL] = {
 #define SUPERIO_HANDLER_MAX_ENTRIES 32
 static SUPERIO_PORT_HANDLER_T hdlr_table[SUPERIO_HANDLER_MAX_ENTRIES];
 static uint8_t total_entries = 0;
+static lpc_io_observer_t io_observer = NULL;
 
 static void io_write_hdlr(uint32_t address, uint8_t *data)
 {
+    bool claimed = false;
     for (uint8_t tidx = 0; tidx < total_entries; tidx++)
     {
         if ((address & hdlr_table[tidx].mask) == hdlr_table[tidx].port_base)
         {
-            hdlr_table[tidx].write_cback(address, data);
+            claimed = true;
+            if (hdlr_table[tidx].write_cback)
+            {
+                hdlr_table[tidx].write_cback(address, data);
+            }
         }
+    }
+    if (io_observer)
+    {
+        io_observer((uint16_t)address, *data, true, claimed);
     }
 }
 
 static void io_read_hdlr(uint32_t address, uint8_t *data)
 {
+    bool claimed = false;
     for (uint8_t tidx = 0; tidx < total_entries; tidx++)
     {
         if ((address & hdlr_table[tidx].mask) == hdlr_table[tidx].port_base)
         {
-            hdlr_table[tidx].read_cback(address, data);
+            claimed = true;
+            if (hdlr_table[tidx].read_cback)
+            {
+                hdlr_table[tidx].read_cback(address, data);
+            }
         }
+    }
+    if (io_observer)
+    {
+        io_observer((uint16_t)address, *data, false, claimed);
     }
 }
 
@@ -330,6 +349,12 @@ bool lpc_interface_add_io_handler(uint16_t port_base, uint16_t mask, SUPERIO_POR
     hdlr_table[total_entries].write_cback = write_cback;
 
     total_entries++;
+    return true;
+}
+
+void lpc_interface_set_io_observer(lpc_io_observer_t observer)
+{
+    io_observer = observer;
 }
 
 void lpc_interface_poll()

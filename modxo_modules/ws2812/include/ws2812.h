@@ -33,3 +33,8 @@ typedef enum
 
 extern MODXO_TASK ws2812_hdlr;
 extern nvm_register_t ws2812_nvm;
+
+/* Suspend/resume WS2812 PIO1 usage during passive LPC tap capture sessions. */
+void ws2812_suspend_for_capture(void);
+void ws2812_resume_after_capture(void);
+bool ws2812_is_suspended(void);

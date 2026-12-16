@@ -6,6 +6,8 @@ USB CDC1 control port: line-based text protocol.
 CDC0 remains the SuperIO / COM1 bridge (unchanged).
 */
 #include <oob_debug.h>
+#include <lpc_analyzer.h>
+#include <lpc_tap.h>
 
 #include <ctype.h>
 #include <stdio.h>
@@ -134,9 +136,19 @@ static void check_hb_stale(void)
     uint32_t age_ms = (time_us_32() - hb->last_write_us) / 1000u;
     if (age_ms >= hb->stale_timeout_ms) {
         if (!stale_announced) {
-            char msg[80];
-            snprintf(msg, sizeof(msg), "HB-STALE age_ms=%u last=0x%02X\r\n",
-                     age_ms, hb->last_value);
+            bool froze = lpc_analyzer_on_hb_stale();
+            lpc_tap_on_hb_stale();
+            char msg[120];
+            if (froze) {
+                lpc_analyzer_status_t st;
+                lpc_analyzer_get_status(&st);
+                snprintf(msg, sizeof(msg),
+                         "HB-STALE age_ms=%u last=0x%02X lpc_frozen=1 count=%u\r\n",
+                         age_ms, hb->last_value, st.ring_count);
+            } else {
+                snprintf(msg, sizeof(msg), "HB-STALE age_ms=%u last=0x%02X\r\n",
+                         age_ms, hb->last_value);
+            }
             cdc_write_str(msg);
             stale_announced = true;
         }
@@ -163,6 +175,10 @@ void oob_control_init(void)
 
 void oob_debug_poll(void)
 {
+    if (lpc_tap_is_streaming()) {
+        lpc_tap_poll();
+        return;
+    }
     if (!poll_kick && !tud_cdc_n_available(OOB_CDC_ITF)) {
         /* Still check stale occasionally via timer kick */
         return;
@@ -177,6 +193,8 @@ static void oob_init(void)
     smbus_bb_init();
     heartbeat_init();
     post_capture_init();
+    lpc_analyzer_init();
+    lpc_tap_init();
     oob_control_init();
 }
 

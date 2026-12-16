@@ -1,0 +1,75 @@
+; SPDX short identifier: BSD-2-Clause
+; BSD 2-Clause License
+;
+; Passive full-cycle LPC bus tap on PIO1 (Phase 2 / Option B).
+; Strictly input-only: NEVER drives LAD/LCLK/LFRAME (pio0 retains pin ownership).
+; Fits in 25 instructions so pio1 SM2 (serirq, 7 instructions) stays active (25+7=32).
+;
+; Emits two 32-bit words per LPC cycle into RX FIFO (consumed via DMA):
+;   Word 0: Address (16-bit for IO cycles, 32-bit for Memory/Flash cycles)
+;   Word 1: [31:28] = CYCTYPE+DIR nibble (0=IO_R, 2=IO_W, 4=MEM_R, 6=MEM_W)
+;           [27:0]  = 7 post-address LAD[3:0] nibbles verbatim on the wire:
+;                     Write: [DATA_LO, DATA_HI, TAR0, TAR1, SYNC0, SYNC1, TAR2]
+;                     Read:  [TAR0, TAR1, SYNC..., DATA_LO, DATA_HI, ...]
+
+.program lpc_tap
+.define public LCLK_PIN   @LPC_CLK@
+.define public LFRAME_PIN @LPC_LFRAME@
+
+.wrap_target
+wait_lframe:
+    wait 0 gpio LFRAME_PIN      ; 0: wait for LFRAME# asserted (low)
+    wait 0 gpio LCLK_PIN        ; 1: align to START clock low
+    wait 1 gpio LCLK_PIN        ; 2: finish START clock
+
+    wait 0 gpio LCLK_PIN        ; 3: sample CYCTYPE+DIR on LCLK low
+    in pins, 4                  ; 4: ISR = CYCTYPE+DIR (ISR was 0 from prior push)
+    mov y, isr                  ; 5: save CYCTYPE+DIR in Y
+    mov osr, isr                ; 6: copy to OSR (shift right, 32 bits remaining)
+    out null, 2                 ; 7: discard bits [1:0]
+    out x, 1                    ; 8: X = bit [2] (0=IO, 1=MEM); OSR still !empty
+    mov isr, null               ; 9: clear ISR for address nibbles
+    wait 1 gpio LCLK_PIN        ; 10: finish CYCTYPE clock
+    jmp !x is_io                ; 11: IO -> 4 address nibbles
+    set x, 7                    ; 12: MEM -> 8 address nibbles
+    jmp nibble_loop             ; 13
+is_io:
+    set x, 3                    ; 14: IO -> 4 address nibbles
+nibble_loop:
+    wait 0 gpio LCLK_PIN        ; 15
+    in pins, 4                  ; 16: shift 4 bits left into ISR
+    wait 1 gpio LCLK_PIN        ; 17
+    jmp x-- nibble_loop         ; 18
+    push noblock                ; 19: Word 0 (addr) or Word 1 (tail); clears ISR
+    jmp !osre do_tail           ; 20: Phase 0 -> do_tail; Phase 1 -> wrap
+.wrap
+do_tail:
+    out null, 32                ; 21: mark OSR empty for Phase 1
+    in y, 4                     ; 22: Word 1[31:28] = CYCTYPE+DIR
+    set x, 6                    ; 23: 7 post-address nibbles (28 bits)
+    jmp nibble_loop             ; 24
+
+% c-sdk {
+#include <hardware/pio.h>
+#include <modxo_pinout.h>
+
+static inline void lpc_tap_program_init(PIO pio, uint sm, uint offset) {
+    pio_sm_set_enabled(pio, sm, false);
+    pio_sm_config c = lpc_tap_program_get_default_config(offset);
+
+    /* Shift ISR left (MSB first), explicit push noblock; shift OSR right (LSB first). */
+    sm_config_set_in_shift(&c, false, false, 32);
+    sm_config_set_out_shift(&c, true, false, 32);
+
+    /* Strictly passive input sampling: NEVER call pio_gpio_init(pio1, ...) on LPC pins! */
+    sm_config_set_in_pins(&c, LPC_LAD_START);
+    sm_config_set_jmp_pin(&c, LPC_LFRAME);
+    sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_RX);
+    sm_config_set_clkdiv(&c, 1.0f);
+
+    pio_sm_init(pio, sm, offset, &c);
+    pio_sm_clear_fifos(pio, sm);
+    pio_sm_exec(pio, sm, pio_encode_mov(pio_isr, pio_null));
+    pio_sm_restart(pio, sm);
+}
+%}

@@ -98,4 +98,7 @@ void oob_control_init(void);
 
 /* Port 0x80 POST capture (see post_capture.h). */
 void post_capture_init(void);
+
+/* Software LPC I/O analyzer (see lpc_analyzer.h). */
+void lpc_analyzer_init(void);
 #endif

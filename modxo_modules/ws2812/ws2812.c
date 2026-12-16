@@ -126,6 +126,9 @@ static const NVM_CONFIG default_nvm_parameters = {
 
 uint8_t selected_strip;
 bool updating_strips;
+static uint ws2812_pio_offset = 0;
+static bool ws2812_pio_loaded = false;
+static volatile bool ws2812_suspended = false;
 
 uint8_t ws2812_reg_buffer[MAX_STRIPS]; // Just in case a 32bit value register is added
 
@@ -616,6 +619,8 @@ static void lpc_port_write(uint16_t address, uint8_t *data)
 
 static void lpc_reset_off(void)
 {
+    if (ws2812_suspended)
+        return;
     uint8_t color = current_led_color;
     ws2812_set_color(LedColorOff);
     current_led_color = color;
@@ -623,6 +628,8 @@ static void lpc_reset_off(void)
 
 static void lpc_reset_on(void)
 {
+    if (ws2812_suspended)
+        return;
     ws2812_set_color(current_led_color);
 }
 
@@ -659,6 +666,11 @@ static void config_write_hdlr(uint16_t address, uint8_t *data)
 // Update LEDs on main loop
 static void ws2812_poll()
 {
+    if (ws2812_suspended)
+    {
+        updating_strips = false;
+        return;
+    }
     if (updating_strips)
     {
         for (uint display_strip = 0; display_strip < MAX_STRIPS; display_strip++)
@@ -683,6 +695,8 @@ static void ws2812_poll()
 
 static void ws2812_update_pixels(void)
 {
+    if (ws2812_suspended)
+        return;
     for (uint i = 0; i < MAX_STRIPS; i++)
     {
         strips[i].next_led_to_display = 0;
@@ -726,7 +740,8 @@ static void ws2812_core1_init()
     LPC_REG_INIT(pixel_effect_reg, pixel_effect_value);
     LPC_REG_RESET(pixel_effect_reg);
 
-    uint offset = pio_add_program(LED_PIO, &ws2812_program);
+    ws2812_pio_offset = pio_add_program(LED_PIO, &ws2812_program);
+    ws2812_pio_loaded = true;
 
     for (uint i = 0; i < MAX_STRIPS; i++)
     {
@@ -742,11 +757,66 @@ static void ws2812_core1_init()
         strips[i].selected_pixel = 0;
         if (strips[i].gpio_pin < DISABLED_STRIP_VALUE)
         {
-            ws2812_program_init(LED_PIO, i, offset, strips[i].gpio_pin, 800000, IS_RGBW);
+            ws2812_program_init(LED_PIO, i, ws2812_pio_offset, strips[i].gpio_pin, 800000, IS_RGBW);
         }
     }
 
     ws2812_update_pixels();
+}
+
+void ws2812_suspend_for_capture(void)
+{
+    if (ws2812_suspended)
+        return;
+
+    ws2812_suspended = true;
+    updating_strips = false;
+
+    for (uint i = 0; i < MAX_STRIPS; i++)
+    {
+        pio_sm_set_enabled(LED_PIO, i, false);
+        pio_sm_clear_fifos(LED_PIO, i);
+        if (strips[i].gpio_pin < DISABLED_STRIP_VALUE)
+        {
+            gpio_init(strips[i].gpio_pin);
+            gpio_set_dir(strips[i].gpio_pin, GPIO_OUT);
+            gpio_put(strips[i].gpio_pin, 0);
+        }
+    }
+
+    if (ws2812_pio_loaded)
+    {
+        pio_remove_program(LED_PIO, &ws2812_program, ws2812_pio_offset);
+        ws2812_pio_loaded = false;
+    }
+}
+
+void ws2812_resume_after_capture(void)
+{
+    if (!ws2812_suspended)
+        return;
+
+    if (!ws2812_pio_loaded)
+    {
+        ws2812_pio_offset = pio_add_program(LED_PIO, &ws2812_program);
+        ws2812_pio_loaded = true;
+    }
+
+    for (uint i = 0; i < MAX_STRIPS; i++)
+    {
+        if (strips[i].gpio_pin < DISABLED_STRIP_VALUE)
+        {
+            ws2812_program_init(LED_PIO, i, ws2812_pio_offset, strips[i].gpio_pin, 800000, IS_RGBW);
+        }
+    }
+
+    ws2812_suspended = false;
+    ws2812_update_pixels();
+}
+
+bool ws2812_is_suspended(void)
+{
+    return ws2812_suspended;
 }
 
 static void ws2812_init() {

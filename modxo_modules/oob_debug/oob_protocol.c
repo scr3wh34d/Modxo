@@ -7,6 +7,8 @@ Line-oriented control protocol. This file is written to also build on a host
 hardware.
 */
 #include <oob_debug.h>
+#include <lpc_analyzer.h>
+#include <lpc_tap.h>
 
 #include <ctype.h>
 #include <stdio.h>
@@ -75,6 +77,20 @@ static int parse_u8(const char **p, uint8_t *out)
     return 1;
 }
 
+static int parse_u16(const char **p, uint16_t *out)
+{
+    char *end = NULL;
+    skip_ws(p);
+    unsigned long v = strtoul(*p, &end, 0);
+    if (end == *p || v > 0xFFFFul) {
+        return 0;
+    }
+    *out = (uint16_t)v;
+    *p = end;
+    skip_ws(p);
+    return 1;
+}
+
 static int parse_u32(const char **p, uint32_t *out)
 {
     char *end = NULL;
@@ -115,6 +131,8 @@ static void fill_help(oob_cmd_result_t *out)
              "  hb-stale <ms>     (0 disables unsolicited HB-STALE)\r\n"
              "  post             (dump port 0x80 POST capture)\r\n"
              "  post clear       (reset first+recent buffers)\r\n"
+             "  lpc status|log|watch|arm|freeze|clear|count\r\n"
+             "  lpc tap start|stop|status|filter|dump\r\n"
              "  smbus scan\r\n"
              "  smbus read <addr7> <reg>\r\n"
              "  smbus write <addr7> <reg> <val>\r\n"
@@ -323,6 +341,507 @@ static void do_power(oob_cmd_result_t *out, uint8_t cmd, const char *name, const
 }
 #endif
 
+static void fill_lpc_status(oob_cmd_result_t *out)
+{
+    lpc_analyzer_status_t st;
+    lpc_analyzer_get_status(&st);
+
+    char *p = out->reply;
+    size_t left = sizeof(out->reply);
+    int n = snprintf(p, left,
+                     "OK lpc status state=%s freeze=%s ring=%u/%u written=%u dropped=%u "
+                     "reads=%u writes=%u post=%u rem=%u watches=%u\r\n",
+                     lpc_analyzer_state_str(st.state),
+                     lpc_analyzer_freeze_str(st.freeze_reason),
+                     st.ring_count, (unsigned)LPC_IO_RING_SIZE,
+                     st.ring_written, st.ring_dropped,
+                     st.total_reads, st.total_writes,
+                     st.post_samples, st.post_remaining,
+                     (unsigned)st.watch_active);
+    if (n < 0 || (size_t)n >= left) {
+        out->ok = false;
+        return;
+    }
+    p += n;
+    left -= (size_t)n;
+
+    for (uint32_t i = 0; i < LPC_WATCH_SLOTS; i++) {
+        if (!st.watches[i].enabled) {
+            continue;
+        }
+        const char *dir = (st.watches[i].dir_mask == LPC_DIR_READ) ? "r" :
+                          (st.watches[i].dir_mask == LPC_DIR_WRITE) ? "w" : "rw";
+        n = snprintf(p, left, "  watch[%u] port=0x%04X mask=0x%04X dir=%s mode=%s hits=%u\r\n",
+                     i, st.watches[i].port, st.watches[i].mask, dir,
+                     lpc_watch_mode_str((lpc_watch_mode_t)st.watches[i].mode),
+                     st.watches[i].hits);
+        if (n < 0 || (size_t)n >= left) {
+            break;
+        }
+        p += n;
+        left -= (size_t)n;
+    }
+    out->ok = true;
+}
+
+static void fill_lpc_count(oob_cmd_result_t *out)
+{
+    lpc_analyzer_status_t st;
+    lpc_analyzer_get_status(&st);
+
+    char *p = out->reply;
+    size_t left = sizeof(out->reply);
+    int n = snprintf(p, left, "OK lpc count reads=%u writes=%u ring=%u dropped=%u\r\n",
+                     st.total_reads, st.total_writes, st.ring_count, st.ring_dropped);
+    if (n < 0 || (size_t)n >= left) {
+        out->ok = false;
+        return;
+    }
+    p += n;
+    left -= (size_t)n;
+
+    for (uint32_t i = 0; i < LPC_WATCH_SLOTS; i++) {
+        if (!st.watches[i].enabled) {
+            continue;
+        }
+        n = snprintf(p, left, "  watch[%u] port=0x%04X mask=0x%04X hits=%u\r\n",
+                     i, st.watches[i].port, st.watches[i].mask, st.watches[i].hits);
+        if (n < 0 || (size_t)n >= left) {
+            break;
+        }
+        p += n;
+        left -= (size_t)n;
+    }
+    out->ok = true;
+}
+
+static void fill_lpc_log(oob_cmd_result_t *out, uint32_t req_count, bool has_offset, uint32_t offset)
+{
+    /* Cap per-page entries so formatted output fits inside reply[2048]. */
+    enum { MAX_PAGE = 48 };
+    if (req_count == 0) {
+        req_count = 32;
+    }
+    if (req_count > MAX_PAGE) {
+        req_count = MAX_PAGE;
+    }
+
+    uint32_t total = 0;
+    lpc_analyzer_read_log(NULL, 0, 0, &total);
+    if (!has_offset) {
+        offset = (total > req_count) ? (total - req_count) : 0;
+    }
+
+    lpc_io_entry_t page[MAX_PAGE];
+    uint32_t got = lpc_analyzer_read_log(page, req_count, offset, &total);
+
+    char *p = out->reply;
+    size_t left = sizeof(out->reply);
+    int n = snprintf(p, left, "OK lpc log total=%u offset=%u n=%u\r\n", total, offset, got);
+    if (n < 0 || (size_t)n >= left) {
+        out->ok = false;
+        return;
+    }
+    p += n;
+    left -= (size_t)n;
+
+    uint32_t t0 = got ? page[0].time_us : 0;
+    for (uint32_t i = 0; i < got; i++) {
+        uint32_t rel = page[i].time_us - t0;
+        char dir = (page[i].flags & LPC_IO_FLAG_WRITE) ? 'W' : 'R';
+        char clm = (page[i].flags & LPC_IO_FLAG_CLAIMED) ? 'C' : '-';
+        char hit = (page[i].flags & LPC_IO_FLAG_WATCH_HIT) ? '*' : '-';
+        n = snprintf(p, left, "%u +%u %c %04X %02X %c%c\r\n",
+                     offset + i, rel, dir, page[i].port, page[i].data, clm, hit);
+        if (n < 0 || (size_t)n >= left) {
+            break;
+        }
+        p += n;
+        left -= (size_t)n;
+    }
+    if (left >= 5) {
+        snprintf(p, left, "OK\r\n");
+    }
+    out->ok = true;
+}
+
+static void fill_lpc_tap_status(oob_cmd_result_t *out)
+{
+    lpc_tap_status_t st;
+    lpc_tap_get_status(&st);
+    const char *cyc = (st.cyc_mask == LPC_TAP_CYC_IO) ? "io" :
+                      (st.cyc_mask == LPC_TAP_CYC_MEM) ? "mem" : "all";
+    snprintf(out->reply, sizeof(out->reply),
+             "OK lpc tap state=%s cyc=%s valid=%u flips=%u overruns=%u "
+             "frames=%u drops=%u led_off=%u filter=%u(0x%08X/0x%08X)\r\n",
+             lpc_tap_state_str(st.state), cyc, st.valid_records, st.half_flips,
+             st.dma_overruns, st.stream_frames, st.stream_drops,
+             (unsigned)st.ws2812_suspended, (unsigned)st.filter_enabled,
+             st.filter_addr, st.filter_mask);
+    out->ok = true;
+}
+
+static void fill_lpc_tap_dump(oob_cmd_result_t *out, uint32_t req_count,
+                              bool has_offset, uint32_t offset)
+{
+    enum { MAX_PAGE = 48 };
+    if (req_count == 0) {
+        req_count = 32;
+    }
+    if (req_count > MAX_PAGE) {
+        req_count = MAX_PAGE;
+    }
+
+    uint32_t total = 0;
+    lpc_tap_read_records(NULL, 0, 0, &total);
+    if (!has_offset) {
+        offset = (total > req_count) ? (total - req_count) : 0;
+    }
+
+    lpc_tap_record_t page[MAX_PAGE];
+    uint32_t got = lpc_tap_read_records(page, req_count, offset, &total);
+
+    char *p = out->reply;
+    size_t left = sizeof(out->reply);
+    int n = snprintf(p, left, "OK lpc tap dump total=%u offset=%u n=%u\r\n", total, offset, got);
+    if (n < 0 || (size_t)n >= left) {
+        out->ok = false;
+        return;
+    }
+    p += n;
+    left -= (size_t)n;
+
+    for (uint32_t i = 0; i < got; i++) {
+        n = snprintf(p, left, "%u %08X %08X\r\n", offset + i, page[i].addr, page[i].meta);
+        if (n < 0 || (size_t)n >= left) {
+            break;
+        }
+        p += n;
+        left -= (size_t)n;
+    }
+    if (left >= 5) {
+        snprintf(p, left, "OK\r\n");
+    }
+    out->ok = true;
+}
+
+static bool handle_lpc_tap_cmd(const char *p, oob_cmd_result_t *out, bool execute)
+{
+    if (*p == '\0' || match_cmd(&p, "status")) {
+        if (execute) {
+            fill_lpc_tap_status(out);
+        } else {
+            snprintf(out->reply, sizeof(out->reply), "OK lpc tap status\r\n");
+            out->ok = true;
+        }
+        return true;
+    }
+
+    if (match_cmd(&p, "stop")) {
+        if (execute) {
+            lpc_tap_stop(true);
+        }
+        snprintf(out->reply, sizeof(out->reply), "OK lpc tap stop\r\n");
+        out->ok = true;
+        return true;
+    }
+
+    if (match_cmd(&p, "start")) {
+        uint8_t cyc_mask = LPC_TAP_CYC_ALL;
+        bool stream_mode = false;
+        while (*p != '\0') {
+            if (match_cmd(&p, "all")) {
+                cyc_mask = LPC_TAP_CYC_ALL;
+            } else if (match_cmd(&p, "mem")) {
+                cyc_mask = LPC_TAP_CYC_MEM;
+            } else if (match_cmd(&p, "io")) {
+                cyc_mask = LPC_TAP_CYC_IO;
+            } else if (match_cmd(&p, "ring")) {
+                stream_mode = false;
+            } else if (match_cmd(&p, "stream")) {
+                stream_mode = true;
+            } else {
+                snprintf(out->reply, sizeof(out->reply),
+                         "ERR usage: lpc tap start [all|mem|io] [ring|stream]\r\n");
+                out->ok = false;
+                return true;
+            }
+        }
+        if (execute) {
+            if (!lpc_tap_start(cyc_mask, stream_mode)) {
+                snprintf(out->reply, sizeof(out->reply), "ERR lpc tap start failed (PIO1/DMA busy)\r\n");
+                out->ok = false;
+                return true;
+            }
+        }
+        snprintf(out->reply, sizeof(out->reply), "OK lpc tap start %s\r\n",
+                 stream_mode ? "stream" : "ring");
+        out->ok = true;
+        return true;
+    }
+
+    if (match_cmd(&p, "filter")) {
+        if (match_cmd(&p, "clear")) {
+            if (execute) {
+                lpc_tap_set_filter(0, 0, false);
+            }
+            snprintf(out->reply, sizeof(out->reply), "OK lpc tap filter clear\r\n");
+            out->ok = true;
+            return true;
+        }
+        uint32_t addr = 0, mask = 0xFFFFFFFFu;
+        if (!parse_u32(&p, &addr)) {
+            snprintf(out->reply, sizeof(out->reply),
+                     "ERR usage: lpc tap filter <addr> [mask] | clear\r\n");
+            out->ok = false;
+            return true;
+        }
+        if (*p != '\0' && !parse_u32(&p, &mask)) {
+            snprintf(out->reply, sizeof(out->reply),
+                     "ERR usage: lpc tap filter <addr> [mask] | clear\r\n");
+            out->ok = false;
+            return true;
+        }
+        if (execute) {
+            lpc_tap_set_filter(addr, mask, true);
+        }
+        snprintf(out->reply, sizeof(out->reply), "OK lpc tap filter 0x%08X 0x%08X\r\n", addr, mask);
+        out->ok = true;
+        return true;
+    }
+
+    if (match_cmd(&p, "dump")) {
+        uint32_t count = 32;
+        uint32_t offset = 0;
+        bool has_offset = false;
+        if (*p != '\0') {
+            if (!parse_u32(&p, &count)) {
+                snprintf(out->reply, sizeof(out->reply), "ERR usage: lpc tap dump [count] [offset]\r\n");
+                out->ok = false;
+                return true;
+            }
+            if (*p != '\0') {
+                if (!parse_u32(&p, &offset)) {
+                    snprintf(out->reply, sizeof(out->reply), "ERR usage: lpc tap dump [count] [offset]\r\n");
+                    out->ok = false;
+                    return true;
+                }
+                has_offset = true;
+            }
+        }
+        if (execute) {
+            fill_lpc_tap_dump(out, count, has_offset, offset);
+        } else {
+            snprintf(out->reply, sizeof(out->reply), "OK lpc tap dump\r\n");
+            out->ok = true;
+        }
+        return true;
+    }
+
+    snprintf(out->reply, sizeof(out->reply),
+             "ERR usage: lpc tap start|stop|status|filter|dump\r\n");
+    out->ok = false;
+    return true;
+}
+
+static bool handle_lpc_cmd(const char *p, oob_cmd_result_t *out, bool execute)
+{
+    if (match_cmd(&p, "tap")) {
+        return handle_lpc_tap_cmd(p, out, execute);
+    }
+
+    if (match_cmd(&p, "status") || *p == '\0') {
+        if (execute) {
+            fill_lpc_status(out);
+        } else {
+            snprintf(out->reply, sizeof(out->reply), "OK lpc status\r\n");
+            out->ok = true;
+        }
+        return true;
+    }
+
+    if (match_cmd(&p, "count")) {
+        if (execute) {
+            fill_lpc_count(out);
+        } else {
+            snprintf(out->reply, sizeof(out->reply), "OK lpc count\r\n");
+            out->ok = true;
+        }
+        return true;
+    }
+
+    if (match_cmd(&p, "clear")) {
+        if (execute) {
+            lpc_analyzer_clear();
+        }
+        snprintf(out->reply, sizeof(out->reply), "OK lpc clear\r\n");
+        out->ok = true;
+        return true;
+    }
+
+    if (match_cmd(&p, "freeze")) {
+        if (execute) {
+            lpc_analyzer_freeze(LPC_FREEZE_MANUAL);
+        }
+        snprintf(out->reply, sizeof(out->reply), "OK lpc freeze\r\n");
+        out->ok = true;
+        return true;
+    }
+
+    if (match_cmd(&p, "log")) {
+        uint32_t count = 32;
+        uint32_t offset = 0;
+        bool has_offset = false;
+        if (*p != '\0') {
+            if (!parse_u32(&p, &count)) {
+                snprintf(out->reply, sizeof(out->reply), "ERR usage: lpc log [count] [offset]\r\n");
+                out->ok = false;
+                return true;
+            }
+            if (*p != '\0') {
+                if (!parse_u32(&p, &offset)) {
+                    snprintf(out->reply, sizeof(out->reply), "ERR usage: lpc log [count] [offset]\r\n");
+                    out->ok = false;
+                    return true;
+                }
+                has_offset = true;
+            }
+        }
+        if (execute) {
+            fill_lpc_log(out, count, has_offset, offset);
+        } else {
+            snprintf(out->reply, sizeof(out->reply), "OK lpc log\r\n");
+            out->ok = true;
+        }
+        return true;
+    }
+
+    if (match_cmd(&p, "arm")) {
+        lpc_analyzer_state_t mode = LPC_ANALYZER_ARMED_HB_STALE;
+        uint32_t post_n = LPC_TRIGGER_DEFAULT_POST;
+        if (*p == '\0' || match_cmd(&p, "hb-stale")) {
+            mode = LPC_ANALYZER_ARMED_HB_STALE;
+        } else if (match_cmd(&p, "free")) {
+            mode = LPC_ANALYZER_RUNNING;
+        } else if (match_cmd(&p, "idle")) {
+            mode = LPC_ANALYZER_IDLE;
+        } else if (match_cmd(&p, "trigger")) {
+            mode = LPC_ANALYZER_ARMED_TRIGGER;
+            if (*p != '\0' && !parse_u32(&p, &post_n)) {
+                snprintf(out->reply, sizeof(out->reply),
+                         "ERR usage: lpc arm [hb-stale|free|idle|trigger [post_n]]\r\n");
+                out->ok = false;
+                return true;
+            }
+        } else {
+            snprintf(out->reply, sizeof(out->reply),
+                     "ERR usage: lpc arm [hb-stale|free|idle|trigger [post_n]]\r\n");
+            out->ok = false;
+            return true;
+        }
+        if (execute) {
+            lpc_analyzer_arm(mode, post_n);
+        }
+        snprintf(out->reply, sizeof(out->reply), "OK lpc arm %s post=%u\r\n",
+                 lpc_analyzer_state_str(mode), post_n);
+        out->ok = true;
+        return true;
+    }
+
+    if (match_cmd(&p, "watch")) {
+        if (*p == '\0' || match_cmd(&p, "list")) {
+            if (execute) {
+                fill_lpc_status(out);
+            } else {
+                snprintf(out->reply, sizeof(out->reply), "OK lpc watch list\r\n");
+                out->ok = true;
+            }
+            return true;
+        }
+        if (match_cmd(&p, "clear")) {
+            if (execute) {
+                lpc_analyzer_watch_clear();
+            }
+            snprintf(out->reply, sizeof(out->reply), "OK lpc watch clear\r\n");
+            out->ok = true;
+            return true;
+        }
+        if (match_cmd(&p, "del")) {
+            uint8_t slot = 0;
+            if (!parse_u8(&p, &slot) || slot >= LPC_WATCH_SLOTS) {
+                snprintf(out->reply, sizeof(out->reply), "ERR usage: lpc watch del <0..%u>\r\n",
+                         (unsigned)(LPC_WATCH_SLOTS - 1u));
+                out->ok = false;
+                return true;
+            }
+            if (execute) {
+                lpc_analyzer_watch_del(slot);
+            }
+            snprintf(out->reply, sizeof(out->reply), "OK lpc watch del %u\r\n", (unsigned)slot);
+            out->ok = true;
+            return true;
+        }
+
+        uint16_t port = 0, mask = 0xFFFF;
+        if (!parse_u16(&p, &port)) {
+            snprintf(out->reply, sizeof(out->reply),
+                     "ERR usage: lpc watch <port> [mask] [r|w|rw] [log|trigger|ignore]\r\n");
+            out->ok = false;
+            return true;
+        }
+        if (*p != '\0' && isdigit((unsigned char)*p)) {
+            if (!parse_u16(&p, &mask)) {
+                snprintf(out->reply, sizeof(out->reply), "ERR invalid mask\r\n");
+                out->ok = false;
+                return true;
+            }
+        }
+        uint8_t dir_mask = LPC_DIR_RW;
+        lpc_watch_mode_t wmode = LPC_WATCH_LOG;
+        while (*p != '\0') {
+            if (match_cmd(&p, "r")) {
+                dir_mask = LPC_DIR_READ;
+            } else if (match_cmd(&p, "w")) {
+                dir_mask = LPC_DIR_WRITE;
+            } else if (match_cmd(&p, "rw")) {
+                dir_mask = LPC_DIR_RW;
+            } else if (match_cmd(&p, "log")) {
+                wmode = LPC_WATCH_LOG;
+            } else if (match_cmd(&p, "trigger")) {
+                wmode = LPC_WATCH_TRIGGER;
+            } else if (match_cmd(&p, "ignore")) {
+                wmode = LPC_WATCH_IGNORE;
+            } else {
+                snprintf(out->reply, sizeof(out->reply),
+                         "ERR usage: lpc watch <port> [mask] [r|w|rw] [log|trigger|ignore]\r\n");
+                out->ok = false;
+                return true;
+            }
+        }
+        if (!execute) {
+            snprintf(out->reply, sizeof(out->reply), "OK lpc watch 0x%04X 0x%04X\r\n", port, mask);
+            out->ok = true;
+            return true;
+        }
+        int slot = lpc_analyzer_watch_add(port, mask, dir_mask, wmode);
+        if (slot < 0) {
+            snprintf(out->reply, sizeof(out->reply), "ERR watch table full (max %u)\r\n",
+                     (unsigned)LPC_WATCH_SLOTS);
+            out->ok = false;
+            return true;
+        }
+        snprintf(out->reply, sizeof(out->reply), "OK lpc watch[%d] 0x%04X/0x%04X %s\r\n",
+                 slot, port, mask, lpc_watch_mode_str(wmode));
+        out->ok = true;
+        return true;
+    }
+
+    snprintf(out->reply, sizeof(out->reply),
+             "ERR usage: lpc status|log|watch|arm|freeze|clear|count\r\n");
+    out->ok = false;
+    return true;
+}
+
 bool oob_parse_and_dispatch(const char *line, oob_cmd_result_t *out, bool execute)
 {
     if (!line || !out) {
@@ -406,6 +925,10 @@ bool oob_parse_and_dispatch(const char *line, oob_cmd_result_t *out, bool execut
         snprintf(out->reply, sizeof(out->reply), "ERR usage: post | post clear\r\n");
         out->ok = false;
         return true;
+    }
+
+    if (match_cmd(&p, "lpc")) {
+        return handle_lpc_cmd(p, out, execute);
     }
 
     if (match_cmd(&p, "smbus")) {
