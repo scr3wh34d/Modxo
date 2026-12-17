@@ -1,4 +1,8 @@
-add_library(superio STATIC ${CMAKE_CURRENT_LIST_DIR}/LPC47M152.c ${CMAKE_CURRENT_LIST_DIR}/uart_16550.c)
+add_library(superio STATIC
+    ${CMAKE_CURRENT_LIST_DIR}/LPC47M152.c
+    ${CMAKE_CURRENT_LIST_DIR}/uart_16550.c
+    ${CMAKE_CURRENT_LIST_DIR}/uart_16550_core.c
+)
 
 pico_enable_stdio_usb(superio 1)
 pico_enable_stdio_uart(superio 0)
