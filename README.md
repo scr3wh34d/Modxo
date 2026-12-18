@@ -305,6 +305,8 @@ post                       # dump port 0x80 POST capture
 post clear                 # reset first + recent buffers
 com1                       # COM1 drop counters + LCR/IER/FCR/DLL/DLM
 com1 clear                 # reset COM1 dropped-byte counter
+lpc status|log|watch|arm|freeze|clear|count
+lpc tap start|stop|status|filter|dump
 smbus scan
 smbus read <addr7> <reg>
 smbus write <addr7> <reg> <val>
@@ -315,6 +317,102 @@ off CONFIRM                # PIC 0x10 reg 0x02 = 0x80
 
 Destructive commands require an explicit `CONFIRM` or `--confirm` token so a
 stray line cannot reboot the box.
+
+### SMBus PIC recipes (fan speed)
+
+The firmware has no `fan` verb; fan speed is set with raw `smbus write`
+commands to the PIC at 7-bit address `0x10`. The PIC fan speed register
+`0x06` takes `0..50` (`0x00..0x32`), i.e. the desired percentage divided
+by 2, and register `0x05` selects manual (`0x01`) or automatic (`0x00`)
+fan control.
+
+```
+smbus write 0x10 0x06 0x19   # 50% -> 25 (0x19); scale 0..100% to 0..50
+smbus write 0x10 0x05 0x01   # enable manual fan override
+smbus write 0x10 0x05 0x00   # return fan control to automatic
+```
+
+### LPC bus analyzer (`lpc` / `lpc tap`)
+
+**Phase 1: software LPC I/O analyzer.** Modxo's LPC I/O handler records
+every LPC I/O read and write (post-dispatch) into an 8 KB ring buffer
+(1024 entries of 8 bytes). It starts in `armed_hb_stale` mode.
+
+```
+lpc                              # same as lpc status
+lpc status                       # state, freeze reason, ring use, counters, watches
+lpc count                        # reads / writes / ring entries / dropped + watch hits
+lpc log [count] [offset]         # ring entries oldest->newest; default last 32, max 48 per page
+lpc watch                        # same as lpc watch list (= lpc status)
+lpc watch <port> [mask] [r|w|rw] [log|trigger|ignore]
+lpc watch del <0..7>
+lpc watch clear
+lpc arm [hb-stale|free|idle|trigger [post_n]]
+lpc freeze                       # freeze the ring now
+lpc clear                        # clear ring + counters; frozen/triggered -> running
+```
+
+- Up to 8 watch slots. `mask` defaults to `0xFFFF`, direction to `rw`,
+  mode to `log`. `log` counts hits and marks matching entries with `*`;
+  `ignore` keeps matching cycles out of the ring (they are still counted
+  in reads/writes); `trigger` starts the post-trigger countdown when the
+  analyzer was armed with `lpc arm trigger`.
+- `lpc arm trigger [post_n]` keeps recording for `post_n` entries after a
+  trigger watch hits, then freezes (default `post_n` 128; `0` freezes on
+  the hit).
+- `lpc arm hb-stale` (the default) freezes the ring when the heartbeat
+  goes stale, so the I/O history leading up to a hang is kept. This only
+  happens when `hb-stale <ms>` is non-zero, the guest has written the
+  heartbeat port, and the control port (CDC1) is open. `lpc arm free` records continuously without auto-freeze;
+  `lpc arm idle` stops recording. `lpc arm` also clears the ring.
+- Each `lpc log` line is `index +rel_us R|W port data C|- *|-`, where
+  `C` means Modxo claimed the cycle and `*` marks a watch hit.
+
+**Phase 2: passive PIO1 full-cycle LPC tap.** A passive, input-only PIO1
+program captures full LPC cycles (I/O and memory, including address and
+the post-address TAR/SYNC/data nibbles) without driving the bus. It does
+not rely on `LFRAME#` or the START field: Xbox v1.0–1.5 do not drive
+`LFRAME#` at the LPC header and idle LAD at `0101`, so the scan anchors on
+the CT/DR field instead.
+
+```
+lpc tap                            # same as lpc tap status
+lpc tap start [all|mem|io] [ring|stream]
+lpc tap stop
+lpc tap status
+lpc tap filter <addr> [mask] | clear   # keep records with (addr & mask) == (filter & mask); mask defaults to 0xFFFFFFFF
+lpc tap dump [count] [offset]      # SRAM capture, oldest->newest; default last 32, max 48 per page
+```
+
+- `ring` (default) stores records in a 16 KB ping-pong DMA ring in SRAM
+  (2 x 8 KB) that `lpc tap dump` reads after `lpc tap stop`. A ring
+  capture is also stopped and frozen when HB-STALE fires.
+- `stream` sends records live over CDC1 as binary frames (magic `AA 55`,
+  sequence, drop count, up to 32 records, CRC-16/CCITT-FALSE). Send `q`
+  or Ctrl-C on the control port to stop streaming. Streaming also stops
+  if the host closes CDC1.
+- Starting the tap temporarily suspends `ws2812` (the LED) so the tap
+  fits on `pio1` alongside `serirq`; `lpc tap status` shows `led_off`.
+  Stopping the tap restores the LED. pio0 emulation and SERIRQ are not
+  affected.
+- Ring captures and dumps were observed to survive soft resets and cold
+  power cycles of the console (Xbox v1.0).
+- Known limitation: during the boot-time BIOS shadow fetch storm, cycles
+  run back-to-back with no idle gap and the scan mostly commits
+  mid-cycle, so those MEM fetch records are not reliable yet.
+
+**Host decoder.** [`tools/lpc_decode.py`](tools/lpc_decode.py) decodes
+both phases on the host, adding Xbox LPC port names and stateful
+SuperIO/RTC/UART decoding, and can collapse sequential flash fetches into
+basic blocks:
+
+```bash
+python3 tools/lpc_decode.py io --all              # Phase 1 ring (or --file saved-lpc-log.txt)
+python3 tools/lpc_decode.py tap-dump --all --blocks
+python3 tools/lpc_decode.py tap-stream --cyc mem --seconds 5 --blocks
+```
+
+Use `-d/--device` to pick the OOB tty (default `/dev/modxo-ctl`).
 
 ### LPC heartbeat
 
